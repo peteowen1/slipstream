@@ -270,3 +270,87 @@ def generate_live_2027_forecasts(
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"[live] Wrote 2027 WDC & WCC forecasts -> {out_path}", flush=True)
     return payload
+
+
+def generate_power_rankings_json(
+    save: bool = True,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Generate machine-readable F1 constructor & driver Kalman power rankings JSON for R2 / web."""
+    ensure_dirs()
+    feat_df, engine = build_feature_table(save=False)
+    latest_season = int(feat_df["season"].max())
+    s_df = feat_df[feat_df["season"] == latest_season]
+    latest_round = int(s_df["round"].max())
+    latest_race_name = str(s_df[s_df["round"] == latest_round]["race_name"].iloc[0])
+    lineup = get_2027_lineup_from_latest_grid()
+    cname_map = dict(zip(lineup["constructor_lineage"], lineup["constructor_name"]))
+
+    constructors_out = []
+    for cid, st in engine.cars.items():
+        if st.last_season < latest_season:
+            continue
+        rating = 0.45 * st.q_mu + 0.55 * st.r_mu
+        constructors_out.append({
+            "constructor_lineage": cid,
+            "constructor_name": cname_map.get(cid, cid.replace("_", " ").title()),
+            "combined_rating": round(float(rating), 4),
+            "quali_rating": round(float(st.q_mu), 4),
+            "race_rating": round(float(st.r_mu), 4),
+            "quali_fast": round(float(st.q_fast), 4),
+            "race_fast": round(float(st.r_fast), 4),
+            "momentum": round(float(0.5 * (st.q_fast - st.q_mu) + 0.5 * (st.r_fast - st.r_mu)), 4),
+            "mech_dnf_rate": round(float(st.dnf_num / max(st.dnf_den, 1.0)), 4),
+            "aff_downforce": round(float(st.aff_downforce), 4),
+            "aff_power": round(float(st.aff_power), 4),
+            "aff_street": round(float(st.aff_street), 4),
+            "starts": int(st.starts),
+        })
+    constructors_out.sort(key=lambda x: -x["combined_rating"])
+    for i, c in enumerate(constructors_out, 1):
+        c["rank"] = i
+
+    drivers_out = []
+    for _, lrow in lineup.iterrows():
+        did = str(lrow["driver_id"])
+        cid = str(lrow["constructor_lineage"])
+        dst = engine.drivers.get(did)
+        cst = engine.cars.get(cid)
+        if dst is None:
+            continue
+        drv_skill = 0.45 * dst.q_mu + 0.55 * dst.r_mu
+        car_skill = (0.45 * cst.q_mu + 0.55 * cst.r_mu) if cst is not None else 0.0
+        drivers_out.append({
+            "driver_id": did,
+            "driver_name": str(lrow["driver_name"]),
+            "driver_code": str(lrow["driver_code"]),
+            "constructor_lineage": cid,
+            "constructor_name": str(lrow["constructor_name"]),
+            "driver_skill": round(float(drv_skill), 4),
+            "car_rating": round(float(car_skill), 4),
+            "package_rating": round(float(drv_skill + car_skill), 4),
+            "quali_skill": round(float(dst.q_mu), 4),
+            "race_skill": round(float(dst.r_mu), 4),
+            "racecraft_mu": round(float(dst.racecraft_mu), 4),
+            "crash_dnf_rate": round(float(dst.dnf_num / max(dst.dnf_den, 1.0)), 4),
+            "aff_street": round(float(dst.aff_street), 4),
+            "aff_wet": round(float(dst.aff_wet), 4),
+            "starts": int(dst.starts),
+        })
+    drivers_out.sort(key=lambda x: -x["driver_skill"])
+    for i, d in enumerate(drivers_out, 1):
+        d["skill_rank"] = i
+
+    payload = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "as_of_season": latest_season,
+        "as_of_round": latest_round,
+        "as_of_race_name": latest_race_name,
+        "constructors": constructors_out,
+        "drivers": drivers_out,
+    }
+    if save:
+        dest = out_path or (PROCESSED / "f1_power_rankings.json")
+        dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"[live] Wrote F1 power rankings ({len(constructors_out)} teams, {len(drivers_out)} drivers) -> {dest}", flush=True)
+    return payload

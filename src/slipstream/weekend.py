@@ -1,0 +1,439 @@
+"""Automated Race-Weekend Multi-Stage Pricer (Stage 0 Pre-Weekend / Stage 1 Post-FP / Stage 2 Post-Quali).
+
+Prices any upcoming 2027+ Grand Prix OR strictly causal historical replay
+(e.g. 2026 Abu Dhabi GP Round 23) using:
+  - Strictly pre-race Joint Constructor+Driver Kalman ratings
+  - Circuit overtaking / downforce / power / street profile
+  - Confirmed starting grid, qualifying pace gap, FIA grid penalties, and optional rain fraction
+  - Coherent Top-5 Plackett-Luce Conditional-Logit + 10,000-draw DNF MC Simulator
+
+Outputs mutually coherent probabilities for:
+  - Race Winner (`p_win`, sum == 1.0)
+  - Top-Scoring Constructor (`p_top_constructor`, sum == 1.0)
+  - Podium Top 3 (`p_podium`, sum == 3.0)
+  - Top 5 (`p_top5`, sum == 5.0)
+  - Top 6 (`p_top6`, sum == 6.0)
+  - Points Finish Top 10 (`p_top10`, sum == 10.0)
+  - Top Driver H2H pairs (all intra-team teammate battles + top front-grid cross-team battles)
+
+Writes machine-readable JSON to `data/processed/f1_weekend_forecast.json`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .circuits import get_circuit_profile
+from .features import STAGE_FEATURES, build_feature_table
+from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid
+from .models import ConditionalLogitRaceModel, simulate_race_markets
+from .paths import PROCESSED, ensure_dirs
+from .ratings import F1KalmanEngine
+
+
+def _apply_grid_overrides(
+    race_df: pd.DataFrame,
+    grid_overrides: list[dict[str, Any]] | None,
+    circuit_id: str,
+) -> pd.DataFrame:
+    """Apply confirmed qualifying / starting grid / penalty / FP overrides to a single-race DataFrame."""
+    df = race_df.copy()
+    prof = get_circuit_profile(circuit_id)
+
+    if grid_overrides:
+        by_did = {str(o["driver_id"]): o for o in grid_overrides if o.get("driver_id")}
+        by_code = {str(o["driver_code"]).upper(): o for o in grid_overrides if o.get("driver_code")}
+        for idx, row in df.iterrows():
+            ov = by_did.get(str(row["driver_id"])) or by_code.get(str(row.get("driver_code", "")).upper())
+            if not ov:
+                continue
+            for col in ("grid", "quali_pos", "quali_gap_pct", "fp2_z", "fp3_z", "fp_wavg_z", "fp_longrun_z"):
+                if col in ov and ov[col] is not None:
+                    df.at[idx, col] = float(ov[col])
+            if "grid_penalty_places" in ov and ov["grid_penalty_places"] is not None:
+                df.at[idx, "_explicit_penalty"] = float(ov["grid_penalty_places"])
+
+    # Recompute derived Stage 2 grid & qualifying features cleanly so overrides stay 100% consistent
+    grid_clean = pd.to_numeric(df.get("grid", 10), errors="coerce").fillna(20).clip(1, 22).astype(float)
+    qpos_clean = pd.to_numeric(df.get("quali_pos", grid_clean), errors="coerce").fillna(grid_clean).clip(1, 22).astype(float)
+    qgap = pd.to_numeric(df.get("quali_gap_pct", np.nan), errors="coerce")
+    if qgap.notna().sum() >= 6:
+        med_q = float(qgap.median())
+        sd_q = max(float(qgap.std()), 0.35)
+        quali_z = ((med_q - qgap) / sd_q).clip(-3.0, 3.0)
+    else:
+        quali_z = pd.Series(np.nan, index=df.index)
+    quali_z_fb = (10.5 - qpos_clean) / 5.5
+
+    df["grid_clean"] = grid_clean
+    df["quali_pos"] = qpos_clean
+    df["quali_pace_z"] = quali_z.fillna(quali_z_fb)
+    df["quali_pace_rel_pole"] = df["quali_pace_z"] - float(df["quali_pace_z"].max())
+    df["car_quali_pace_z"] = df.groupby("constructor_lineage")["quali_pace_z"].transform("max")
+    df["grid_log"] = -np.log(grid_clean)
+    df["grid_inv"] = 1.0 / grid_clean
+    df["grid_x_overtake"] = df["grid_log"] * prof.overtake_diff
+    if "_explicit_penalty" in df.columns:
+        df["grid_penalty_places"] = df["_explicit_penalty"].fillna(grid_clean - qpos_clean).clip(-5.0, 15.0)
+        df.drop(columns=["_explicit_penalty"], inplace=True)
+    else:
+        df["grid_penalty_places"] = (grid_clean - qpos_clean).clip(-5.0, 15.0)
+    df["is_front_row"] = (grid_clean <= 2.0).astype(float)
+    df["is_pole"] = (grid_clean == 1.0).astype(float)
+    df["is_p2"] = (grid_clean == 2.0).astype(float)
+    df["is_p3"] = (grid_clean == 3.0).astype(float)
+    df["quali_vs_prior_surprise"] = df["quali_pace_z"] - df["comb_q_mu_rel_mean"]
+    return df
+
+
+def _build_upcoming_race_df(
+    engine: F1KalmanEngine,
+    season: int,
+    round_num: int,
+    race_name: str,
+    circuit_id: str,
+    lineup_df: pd.DataFrame,
+    is_wet: float = 0.0,
+    grid_overrides: list[dict[str, Any]] | None = None,
+) -> pd.DataFrame:
+    """Build a zero-leakage single-race feature table for an upcoming Grand Prix."""
+    eng = copy.deepcopy(engine)
+    if eng.current_season is not None and season > eng.current_season:
+        eng._apply_offseason_transition(season)
+        eng.current_season = season
+
+    rows = []
+    for i, lrow in lineup_df.reset_index(drop=True).iterrows():
+        snap = eng.snapshot_entry(
+            driver_id=str(lrow["driver_id"]),
+            constructor_id=str(lrow["constructor_lineage"]),
+            circuit_id=circuit_id,
+            season=season,
+            is_wet=is_wet,
+        )
+        snap.update({
+            "season": season,
+            "round": round_num,
+            "race_name": race_name,
+            "circuit_id": circuit_id,
+            "driver_id": str(lrow["driver_id"]),
+            "driver_name": str(lrow["driver_name"]),
+            "driver_code": str(lrow.get("driver_code", "")),
+            "constructor_lineage": str(lrow["constructor_lineage"]),
+            "constructor_name": str(lrow.get("constructor_name", lrow["constructor_lineage"])),
+            "is_wet": float(is_wet),
+            "grid": float(i + 1),
+            "quali_pos": float(i + 1),
+            "quali_gap_pct": np.nan,
+        })
+        rows.append(snap)
+
+    df = pd.DataFrame(rows)
+    # Within-race relative Kalman features (matching ratings.py run_history exactly)
+    for col in ("comb_q_mu", "comb_r_mu", "comb_fast_mu", "car_q_mu", "car_r_mu", "car_q_fast", "car_r_fast", "drv_q_mu", "drv_r_mu"):
+        df[f"{col}_rel_top"] = df[col] - float(df[col].max())
+        df[f"{col}_rel_mean"] = df[col] - float(df[col].mean())
+    tm_mean = df.groupby("constructor_lineage")["drv_q_mu"].transform("mean")
+    df["drv_q_vs_teammate"] = 2.0 * (df["drv_q_mu"] - tm_mean)
+
+    for col in ("drv_season_pts", "car_season_pts"):
+        mx = float(df[col].max())
+        df[f"{col}_rel"] = df[col] / mx if mx > 0 else 0.0
+
+    # Stage 1 defaults (fall back to Kalman prior unless overrides supply FP pace)
+    df["fp_has_data"] = 0.0
+    df["sprint_has_data"] = 0.0
+    df["fp_wavg_z"] = df["comb_q_mu_rel_mean"]
+    df["fp3_z"] = df["fp_wavg_z"]
+    df["fp2_z"] = df["fp_wavg_z"]
+    df["fp_longrun_z"] = df["comb_r_mu_rel_mean"]
+    df["sprint_pace_z"] = df["fp_wavg_z"]
+    if grid_overrides:
+        has_fp = any(
+            any(k in o and o[k] is not None for k in ("fp2_z", "fp3_z", "fp_wavg_z", "fp_longrun_z"))
+            for o in grid_overrides
+        )
+        if has_fp:
+            df["fp_has_data"] = 1.0
+
+    # If no explicit grid overrides for an upcoming race, order default grid by comb_q_mu
+    if not grid_overrides:
+        q_order = df["comb_q_mu"].rank(ascending=False, method="first")
+        df["grid"] = q_order
+        df["quali_pos"] = q_order
+
+    df = _apply_grid_overrides(df, grid_overrides, circuit_id)
+    df["fp_wavg_rel_top"] = df["fp_wavg_z"] - float(df["fp_wavg_z"].max())
+    df["fp_car_wavg_z"] = df.groupby("constructor_lineage")["fp_wavg_z"].transform("max")
+    df["fp_vs_prior_surprise"] = df["fp_wavg_z"] - df["comb_q_mu_rel_mean"]
+    return df
+
+
+def _extract_top_h2h_pairs(
+    sim_df: pd.DataFrame,
+    h2h_df: pd.DataFrame,
+    max_cross_pairs: int = 10,
+) -> list[dict[str, Any]]:
+    """Build curated Driver H2H pairs: all teammate battles + top front-grid cross-team battles."""
+    info = {
+        str(r["driver_id"]): {
+            "driver_name": str(r["driver_name"]),
+            "driver_code": str(r["driver_code"]),
+            "constructor_lineage": str(r["constructor_lineage"]),
+            "constructor_name": str(r["constructor_name"]),
+            "p_win": float(r["sim_p_win"]),
+            "exp_pos": float(r["sim_exp_pos"]),
+        }
+        for _, r in sim_df.iterrows()
+    }
+    pairs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add_pair(da: str, db: str, mtype: str) -> None:
+        key = (min(da, db), max(da, db))
+        if key in seen or da not in h2h_df.index or db not in h2h_df.columns:
+            return
+        seen.add(key)
+        p_ab = float(h2h_df.loc[da, db])
+        p_ba = float(h2h_df.loc[db, da])
+        # Put the slight favorite as driver_a for clean display
+        if p_ba > p_ab:
+            da, db = db, da
+            p_ab, p_ba = p_ba, p_ab
+        pairs.append({
+            "matchup_type": mtype,
+            "driver_a": da,
+            "driver_a_name": info[da]["driver_name"],
+            "driver_a_code": info[da]["driver_code"],
+            "driver_a_team": info[da]["constructor_name"],
+            "driver_b": db,
+            "driver_b_name": info[db]["driver_name"],
+            "driver_b_code": info[db]["driver_code"],
+            "driver_b_team": info[db]["constructor_name"],
+            "p_a_beats_b": round(p_ab, 4),
+            "p_b_beats_a": round(p_ba, 4),
+            "fair_odds_a": round(1.0 / max(p_ab, 1e-4), 2),
+            "fair_odds_b": round(1.0 / max(p_ba, 1e-4), 2),
+        })
+
+    # 1. All teammate H2H battles (sorted by team strength)
+    team_order = (
+        sim_df.groupby("constructor_lineage")["sim_exp_pos"].min().sort_values().index.tolist()
+    )
+    for cid in team_order:
+        mates = sim_df[sim_df["constructor_lineage"] == cid]["driver_id"].astype(str).tolist()
+        if len(mates) >= 2:
+            _add_pair(mates[0], mates[1], "teammate")
+
+    # 2. Top front-grid cross-team battles (adjacent pairs among top 8 expected finishers)
+    top_drvs = sim_df.sort_values("sim_exp_pos")["driver_id"].astype(str).tolist()[:8]
+    added_cross = 0
+    for i in range(len(top_drvs)):
+        for j in range(i + 1, len(top_drvs)):
+            da, db = top_drvs[i], top_drvs[j]
+            if info[da]["constructor_lineage"] == info[db]["constructor_lineage"]:
+                continue
+            p_ab = float(h2h_df.loc[da, db])
+            # Prefer competitive matchups (within 25%–75%)
+            if 0.25 <= p_ab <= 0.75:
+                _add_pair(da, db, "front_grid")
+                added_cross += 1
+                if added_cross >= max_cross_pairs:
+                    break
+        if added_cross >= max_cross_pairs:
+            break
+
+    return pairs
+
+
+def price_race_weekend(
+    season: int | None = None,
+    round_num: int | None = None,
+    stage: str = "post_quali",
+    grid_overrides: list[dict[str, Any]] | None = None,
+    is_wet: float | None = None,
+    n_sims: int = 10_000,
+    l2_reg: float = 6.0,
+    pl_top_k: int = 5,
+    gumbel_scale: float = 1.18,
+    seed: int = 42,
+    save: bool = True,
+    out_path: Path | None = None,
+    feat_df: pd.DataFrame | None = None,
+    engine: F1KalmanEngine | None = None,
+) -> dict[str, Any]:
+    """Price any upcoming or historical replay Grand Prix cleanly with coherent MC probabilities."""
+    assert stage in STAGE_FEATURES, f"Unknown stage '{stage}', expected one of {list(STAGE_FEATURES)}"
+    ensure_dirs()
+
+    if feat_df is None or engine is None:
+        feat_df, engine = build_feature_table(save=False)
+
+    # Resolve target race (default: Round 1 of 2027 upcoming calendar)
+    if season is None or round_num is None:
+        nxt = CALENDAR_2027[0]
+        season = int(season or 2027)
+        round_num = int(round_num or nxt["round"])
+
+    match = feat_df[(feat_df["season"] == season) & (feat_df["round"] == round_num)].copy()
+    is_replay = not match.empty
+
+    if is_replay:
+        # Strictly causal training on races BEFORE (season, round_num)
+        train_mask = (
+            ((feat_df["season"] < season) | ((feat_df["season"] == season) & (feat_df["round"] < round_num)))
+            & (feat_df["season"] >= 2010)
+        )
+        train_df = feat_df[train_mask].copy()
+        race_df = match.sort_values("driver_id").reset_index(drop=True)
+        race_name = str(race_df["race_name"].iloc[0])
+        circuit_id = str(race_df["circuit_id"].iloc[0])
+        if is_wet is not None:
+            race_df["is_wet"] = float(is_wet)
+        if grid_overrides:
+            race_df = _apply_grid_overrides(race_df, grid_overrides, circuit_id)
+        wet_used = float(race_df["is_wet"].iloc[0]) if "is_wet" in race_df.columns else 0.0
+    else:
+        train_df = feat_df[feat_df["season"] >= 2010].copy()
+        cal_match = [c for c in CALENDAR_2027 if int(c["round"]) == int(round_num)]
+        if cal_match:
+            race_name = str(cal_match[0]["race_name"])
+            circuit_id = str(cal_match[0]["circuit_id"])
+        else:
+            race_name = f"Grand Prix Round {round_num}"
+            circuit_id = "bahrain"
+        lineup = get_2027_lineup_from_latest_grid()
+        wet_used = float(is_wet) if is_wet is not None else 0.0
+        race_df = _build_upcoming_race_df(
+            engine=engine,
+            season=season,
+            round_num=round_num,
+            race_name=race_name,
+            circuit_id=circuit_id,
+            lineup_df=lineup,
+            is_wet=wet_used,
+            grid_overrides=grid_overrides,
+        )
+
+    n_train_races = int(train_df[["season", "round"]].drop_duplicates().shape[0])
+    fcols = STAGE_FEATURES[stage]
+    model = ConditionalLogitRaceModel(
+        feature_cols=fcols,
+        l2_reg=l2_reg,
+        pl_top_k=pl_top_k,
+    ).fit(train_df, rank_col="position", target_col="y_win")
+
+    u_race = model.predict_utility(race_df)
+    p_win_exact = model.predict_proba(race_df)
+
+    sim_df, h2h_df = simulate_race_markets(
+        race_df,
+        utilities=u_race,
+        dnf_probs=race_df["est_dnf_prob"].to_numpy(),
+        epistemic_sd=race_df["comb_r_sd"].to_numpy(),
+        n_sims=n_sims,
+        gumbel_scale=gumbel_scale,
+        seed=seed,
+        return_h2h=True,
+    )
+    sim_df["p_win_cl"] = p_win_exact
+    sim_df["grid"] = race_df["grid_clean"].astype(int).to_numpy()
+    sim_df["quali_pos"] = race_df["quali_pos"].fillna(race_df["grid_clean"]).astype(int).to_numpy()
+    sim_df["grid_penalty_places"] = race_df["grid_penalty_places"].astype(float).to_numpy()
+    sim_df["est_dnf_prob"] = race_df["est_dnf_prob"].astype(float).to_numpy()
+    if is_replay and "position" in race_df.columns:
+        sim_df["actual_pos"] = race_df["position"].astype(int).to_numpy()
+
+    # Format drivers sorted by sim_p_win descending
+    drivers_out = []
+    for _, r in sim_df.sort_values(["sim_p_win", "sim_exp_pos"], ascending=[False, True]).iterrows():
+        pw = float(r["sim_p_win"])
+        pp = float(r["sim_p_podium"])
+        rec: dict[str, Any] = {
+            "driver_id": str(r["driver_id"]),
+            "driver_name": str(r["driver_name"]),
+            "driver_code": str(r["driver_code"]),
+            "constructor_lineage": str(r["constructor_lineage"]),
+            "constructor_name": str(r["constructor_name"]),
+            "grid": int(r["grid"]),
+            "quali_pos": int(r["quali_pos"]),
+            "grid_penalty_places": round(float(r["grid_penalty_places"]), 1),
+            "p_win": round(pw, 5),
+            "p_win_cl": round(float(r["p_win_cl"]), 5),
+            "fair_win_odds": round(1.0 / max(pw, 1e-4), 2),
+            "p_podium": round(pp, 5),
+            "fair_podium_odds": round(1.0 / max(pp, 1e-4), 2),
+            "p_top5": round(float(r["sim_p_top5"]), 5),
+            "p_top6": round(float(r["sim_p_top6"]), 5),
+            "p_top10": round(float(r["sim_p_top10"]), 5),
+            "exp_pos": round(float(r["sim_exp_pos"]), 2),
+            "exp_pts": round(float(r["sim_exp_pts"]), 2),
+            "est_dnf_prob": round(float(r["est_dnf_prob"]), 4),
+        }
+        if is_replay and "actual_pos" in r:
+            rec["actual_pos"] = int(r["actual_pos"])
+        drivers_out.append(rec)
+
+    # Format constructors sorted by sim_p_top_constructor descending
+    con_rows = []
+    for cid, grp in sim_df.groupby("constructor_lineage"):
+        ptc = float(grp["sim_p_top_constructor"].iloc[0])
+        con_rows.append({
+            "constructor_lineage": str(cid),
+            "constructor_name": str(grp["constructor_name"].iloc[0]),
+            "drivers": grp["driver_code"].astype(str).tolist(),
+            "p_top_constructor": round(ptc, 5),
+            "fair_odds": round(1.0 / max(ptc, 1e-4), 2),
+            "p_any_win": round(float(grp["sim_p_win"].sum()), 5),
+            "exp_pts": round(float(grp["sim_exp_pts"].sum()), 2),
+        })
+    con_rows.sort(key=lambda x: (-x["p_top_constructor"], -x["exp_pts"]))
+
+    h2h_pairs = _extract_top_h2h_pairs(sim_df, h2h_df, max_cross_pairs=10)
+    prof = get_circuit_profile(circuit_id)
+
+    payload: dict[str, Any] = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "mode": "replay" if is_replay else "live",
+        "season": int(season),
+        "round": int(round_num),
+        "race_name": race_name,
+        "circuit_id": circuit_id,
+        "circuit_profile": {
+            "overtake_diff": prof.overtake_diff,
+            "downforce": prof.downforce,
+            "power_sens": prof.power_sens,
+            "is_street": prof.is_street,
+            "tyre_deg": prof.tyre_deg,
+            "sc_base_rate": prof.sc_base_rate,
+        },
+        "stage": stage,
+        "is_wet": round(wet_used, 3),
+        "n_sims": int(n_sims),
+        "n_train_races": n_train_races,
+        "coherence": {
+            "sum_p_win": round(float(sim_df["sim_p_win"].sum()), 4),
+            "sum_p_top_constructor": round(sum(c["p_top_constructor"] for c in con_rows), 4),
+            "sum_p_podium": round(float(sim_df["sim_p_podium"].sum()), 4),
+            "sum_p_top5": round(float(sim_df["sim_p_top5"].sum()), 4),
+            "sum_p_top6": round(float(sim_df["sim_p_top6"].sum()), 4),
+            "sum_p_top10": round(float(sim_df["sim_p_top10"].sum()), 4),
+        },
+        "drivers": drivers_out,
+        "constructors": con_rows,
+        "h2h_pairs": h2h_pairs,
+    }
+
+    if save:
+        dest = out_path or (PROCESSED / "f1_weekend_forecast.json")
+        dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"[weekend] Wrote {season} R{round_num} {race_name} ({stage}) -> {dest}", flush=True)
+
+    return payload

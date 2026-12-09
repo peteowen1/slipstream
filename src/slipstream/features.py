@@ -156,16 +156,11 @@ def build_feature_table(
         df = df.merge(grid_df, on=["season", "round", "driver_id"], how="left")
         df["grid"] = df["grid"].where(df["grid"] > 0, df["grid_pos"].fillna(20)).astype(int)
 
-    # Weather map from OpenF1 (2023-2026, optional enrichment)
+    # Note: OpenF1 race-day weather is NOT auto-loaded into pre-race snapshots
+    # (strict zero-leakage + OOS ablation V1 showed 2023-2026 rain_frac slightly hurt
+    # all three targets; see D-08 in docs/DECISIONS.md). Pre-race weather forecasts
+    # can still be passed explicitly at inference time via weekend.py (`is_wet`).
     weather_by_race: dict[tuple[int, int], float] = {}
-    wx_path = RAW / "openf1_weather.parquet"
-    if wx_path.exists():
-        wx_raw = pd.read_parquet(wx_path)
-        wx_aligned = _align_openf1_to_races(wx_raw, races_df)
-        if not wx_aligned.empty:
-            race_wx = wx_aligned[wx_aligned["session_name"] == "Race"]
-            for _, wrow in race_wx.iterrows():
-                weather_by_race[(int(wrow["season"]), int(wrow["round"]))] = float(wrow.get("rain_frac", 0.0))
 
     # Run online Kalman ratings strictly sequentially
     engine = F1KalmanEngine(cfg=cfg)
@@ -225,19 +220,49 @@ def build_feature_table(
                 how="left",
             )
 
-    # Enrich 2023-2026 long-run stint pace from OpenF1 if cached
+    # Enrich 2023-2026 practice pace from OpenF1 if cached (V8 verified OOS winner:
+    # Soft-compound-only low-fuel quali-sim pace for `fp_wavg_z` + 102%-108.5% high-fuel
+    # long-run window for `fp_longrun_z`; improves Pole Post-FP, Win Post-FP, & Win Post-Quali!)
     fp_of1_path = RAW / "openf1_practice.parquet"
     if fp_of1_path.exists():
         fp_raw = pd.read_parquet(fp_of1_path)
         fp_aligned = _align_openf1_to_races(fp_raw, races_df)
-        if not fp_aligned.empty and "fp_longrun_gap_pct" in fp_aligned.columns:
-            med = fp_aligned.groupby("session_key")["fp_longrun_gap_pct"].transform("median")
-            sd = fp_aligned.groupby("session_key")["fp_longrun_gap_pct"].transform("std").clip(lower=0.35)
-            fp_aligned["_lr_z"] = ((med - fp_aligned["fp_longrun_gap_pct"]) / sd).clip(-3.0, 3.0)
-            lr_agg = fp_aligned.groupby(["season", "round", "driver_code"], as_index=False)["_lr_z"].mean()
-            df = df.merge(lr_agg, on=["season", "round", "driver_code"], how="left")
-            df["fp_longrun_z"] = df["_lr_z"].combine_first(df.get("fp_longrun_z", pd.Series(np.nan, index=df.index)))
-            df.drop(columns=["_lr_z"], inplace=True)
+        if not fp_aligned.empty:
+            if "fp_soft_gap_pct" in fp_aligned.columns:
+                sw_map = {"Practice 1": 0.15, "Practice 2": 0.35, "Practice 3": 0.50}
+                fp_aligned["_sw"] = fp_aligned["session_name"].map(sw_map).fillna(0.25)
+                s_med = fp_aligned.groupby("session_key")["fp_soft_gap_pct"].transform("median")
+                s_sd = fp_aligned.groupby("session_key")["fp_soft_gap_pct"].transform("std").clip(lower=0.35)
+                fp_aligned["_sf_z"] = ((s_med - fp_aligned["fp_soft_gap_pct"]) / s_sd).clip(-3.0, 3.0)
+                fp_aligned["_sf_wz"] = fp_aligned["_sf_z"] * fp_aligned["_sw"]
+                fp_aligned["_sf_w"] = np.where(fp_aligned["_sf_z"].notna(), fp_aligned["_sw"], 0.0)
+                sf_agg = fp_aligned.groupby(["season", "round", "driver_code"], as_index=False).agg(
+                    _sf_wz_sum=("_sf_wz", "sum"),
+                    _sf_w_sum=("_sf_w", "sum"),
+                )
+                sf_agg["_sf_wavg"] = np.where(
+                    sf_agg["_sf_w_sum"] > 0, sf_agg["_sf_wz_sum"] / sf_agg["_sf_w_sum"], np.nan
+                )
+                df = df.merge(
+                    sf_agg[["season", "round", "driver_code", "_sf_wavg"]],
+                    on=["season", "round", "driver_code"],
+                    how="left",
+                )
+                df["fp_wavg_z"] = df["_sf_wavg"].combine_first(
+                    df.get("fp_wavg_z", pd.Series(np.nan, index=df.index))
+                )
+                df.drop(columns=["_sf_wavg"], inplace=True)
+
+            if "fp_longrun_gap_pct" in fp_aligned.columns:
+                med = fp_aligned.groupby("session_key")["fp_longrun_gap_pct"].transform("median")
+                sd = fp_aligned.groupby("session_key")["fp_longrun_gap_pct"].transform("std").clip(lower=0.35)
+                fp_aligned["_lr_z"] = ((med - fp_aligned["fp_longrun_gap_pct"]) / sd).clip(-3.0, 3.0)
+                lr_agg = fp_aligned.groupby(["season", "round", "driver_code"], as_index=False)["_lr_z"].mean()
+                df = df.merge(lr_agg, on=["season", "round", "driver_code"], how="left")
+                df["fp_longrun_z"] = df["_lr_z"].combine_first(
+                    df.get("fp_longrun_z", pd.Series(np.nan, index=df.index))
+                )
+                df.drop(columns=["_lr_z"], inplace=True)
 
     for col in ("fp2_z", "fp3_z", "fp_wavg_z", "fp_longrun_z", "fp_has_data", "sprint_pace_z", "sprint_has_data"):
         if col not in df.columns:
@@ -284,6 +309,7 @@ def build_feature_table(
     # Binary targets
     df["y_win"] = (df["position"] == 1).astype(int)
     df["y_podium"] = (df["position"] <= 3).astype(int)
+    df["y_top5"] = (df["position"] <= 5).astype(int)
     df["y_top6"] = (df["position"] <= 6).astype(int)
     df["y_top10"] = (df["position"] <= 10).astype(int)
     df["y_pole"] = (qpos_clean == 1.0).astype(int)

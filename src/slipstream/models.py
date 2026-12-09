@@ -289,7 +289,8 @@ def simulate_race_markets(
     n_sims: int = 10_000,
     gumbel_scale: float = 1.0,
     seed: int = 42,
-) -> pd.DataFrame:
+    return_h2h: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
     """Coherent Plackett-Luce / Gumbel-Max Monte Carlo race simulator.
 
     Because the top-1 winner of `argmax_i (u_i + Gumbel(0, 1))` has exact
@@ -297,10 +298,12 @@ def simulate_race_markets(
     survival + optional epistemic uncertainty produces:
       - Exact `sum(p_win) == 1.0`
       - Exact `sum(p_podium) == 3.0`
+      - Exact `sum(p_top5) == 5.0`
       - Exact `sum(p_top6) == 6.0`
       - Exact `sum(p_top10) == 10.0`
       - Exact constructor win prob = sum of teammates' `p_win`!
       - Realistic DNF drag on high-failure cars & backmarker podium tails!
+      - Exact pairwise H2H matrix `P(driver_i finishes ahead of driver_j)` when `return_h2h=True`.
     """
     rng = np.random.default_rng(seed)
     n = len(race_df)
@@ -339,6 +342,7 @@ def simulate_race_markets(
     out = race_df[["driver_id", "driver_name", "driver_code", "constructor_lineage", "constructor_name"]].copy()
     out["sim_p_win"] = (ranks == 0).mean(axis=0)
     out["sim_p_podium"] = (ranks < 3).mean(axis=0)
+    out["sim_p_top5"] = (ranks < 5).mean(axis=0)
     out["sim_p_top6"] = (ranks < 6).mean(axis=0)
     out["sim_p_top10"] = (ranks < 10).mean(axis=0)
     out["sim_exp_pos"] = (ranks + 1).mean(axis=0)
@@ -363,4 +367,11 @@ def simulate_race_markets(
     top_car_idx = np.argmax(tie_score, axis=1)
     car_top_prob = {cid: float((top_car_idx == ci).mean()) for ci, cid in enumerate(uniq_cars)}
     out["sim_p_top_constructor"] = [car_top_prob[c] for c in cars]
+
+    if return_h2h:
+        # Exact coherent pairwise finish-ahead matrix: h2h[i, j] = P(rank_i < rank_j)
+        dids = race_df["driver_id"].astype(str).tolist()
+        h2h_mat = (ranks[:, :, None] < ranks[:, None, :]).mean(axis=0)
+        h2h_df = pd.DataFrame(h2h_mat, index=dids, columns=dids)
+        return out, h2h_df
     return out

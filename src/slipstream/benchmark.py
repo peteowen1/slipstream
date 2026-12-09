@@ -111,7 +111,9 @@ def walk_forward_predict(
     xgb_weight: float = 0.25,
     n_sims: int = 4000,
     retrain_every_rounds: int = 4,
-) -> pd.DataFrame:
+    feature_cols_override: list[str] | None = None,
+    return_h2h: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[tuple[int, int], pd.DataFrame]]:
     """Run strictly causal walk-forward predictions across `eval_seasons`.
 
     Retrains every `retrain_every_rounds` races using ONLY strictly earlier
@@ -121,7 +123,7 @@ def walk_forward_predict(
     if target == "pole" and stage == "post_quali":
         raise ValueError("LEAKAGE GUARD: Cannot predict Qualifying Pole using post_quali features!")
 
-    fcols = STAGE_FEATURES[stage]
+    fcols = list(feature_cols_override) if feature_cols_override is not None else STAGE_FEATURES[stage]
     rank_col = "quali_pos" if target == "pole" else "position"
     target_col = "y_pole" if target == "pole" else "y_win"
 
@@ -134,6 +136,7 @@ def walk_forward_predict(
     )
 
     preds_parts: list[pd.DataFrame] = []
+    h2h_by_race: dict[tuple[int, int], pd.DataFrame] = {}
     cl_model: ConditionalLogitRaceModel | None = None
     res_model: ResidualXGBRaceModel | None = None
 
@@ -172,9 +175,9 @@ def walk_forward_predict(
         race_df["u_model"] = u_ens
         race_df["p_model"] = p_ens
 
-        # Coherent MC sim for podium/top6/top10 when predicting race outcomes
+        # Coherent MC sim for podium/top5/top6/top10/H2H when predicting race outcomes
         if target != "pole":
-            sim = simulate_race_markets(
+            sim_res = simulate_race_markets(
                 race_df,
                 utilities=u_ens,
                 dnf_probs=race_df["est_dnf_prob"].to_numpy(),
@@ -182,12 +185,21 @@ def walk_forward_predict(
                 n_sims=n_sims,
                 gumbel_scale=1.18,
                 seed=1000 * s_i + r_i,
+                return_h2h=return_h2h,
             )
-            for col in ("sim_p_win", "sim_p_podium", "sim_p_top6", "sim_p_top10", "sim_exp_pts", "sim_p_top_constructor"):
+            if return_h2h:
+                sim, h2h_df = sim_res
+                h2h_by_race[(s_i, r_i)] = h2h_df
+            else:
+                sim = sim_res
+            for col in ("sim_p_win", "sim_p_podium", "sim_p_top5", "sim_p_top6", "sim_p_top10", "sim_exp_pts", "sim_p_top_constructor"):
                 race_df[col] = sim[col].to_numpy()
         preds_parts.append(race_df)
 
-    return pd.concat(preds_parts, ignore_index=True)
+    out_df = pd.concat(preds_parts, ignore_index=True)
+    if return_h2h:
+        return out_df, h2h_by_race
+    return out_df
 
 
 def _binary_logloss(y: np.ndarray, p: np.ndarray) -> np.ndarray:
@@ -253,8 +265,8 @@ def evaluate_vs_market(
     if fair_col not in mkt.columns:
         return {"n_races": 0, "n_runners": 0}
 
-    # Filter balanced-book snapshots (for podium target sum=3, so normalize ov by 3)
-    ov_scale = 3.0 if market_type == "podium" else 1.0
+    # Filter balanced-book snapshots (for multi-winner markets normalize overround by K)
+    ov_scale = {"podium": 3.0, "top5": 5.0, "top6": 6.0, "top10": 10.0}.get(market_type, 1.0)
     mkt = mkt[mkt[price_col].notna() & mkt[fair_col].notna()].copy()
     mkt["_ov_norm"] = mkt[ov_col] / ov_scale
     mkt = mkt[(mkt["_ov_norm"] >= min_overround) & (mkt["_ov_norm"] <= max_overround)]
@@ -292,15 +304,29 @@ def evaluate_vs_market(
                     "p_mkt_fair": float(mrow[fair_col]),
                     "p_mkt_raw": float(mrow[price_col]),
                     "y": int(hit["y_out"].iloc[0]),
+                    "settled_yes": float(mrow["settled_yes"]) if pd.notna(mrow.get("settled_yes")) else np.nan,
                 })
         else:
-            y_col = {"race_winner": "y_win", "pole": "y_pole", "podium": "y_podium"}[market_type]
+            y_col = {
+                "race_winner": "y_win",
+                "pole": "y_pole",
+                "podium": "y_podium",
+                "top5": "y_top5",
+                "top6": "y_top6",
+                "top10": "y_top10",
+            }[market_type]
             for _, mrow in mg.iterrows():
                 did = _match_selection_to_driver(mrow["selection_raw"], pg)
                 if not did:
                     continue
                 hit = pg[pg["driver_id"] == did]
                 if hit.empty:
+                    continue
+                if y_col in hit.columns:
+                    y_val = int(hit[y_col].iloc[0])
+                elif y_col == "y_top5":
+                    y_val = int(hit["position"].iloc[0] <= 5)
+                else:
                     continue
                 aligned_rows.append({
                     "season": int(s),
@@ -310,7 +336,8 @@ def evaluate_vs_market(
                     "p_model": float(hit[model_prob_col].iloc[0]),
                     "p_mkt_fair": float(mrow[fair_col]),
                     "p_mkt_raw": float(mrow[price_col]),
-                    "y": int(hit[y_col].iloc[0]),
+                    "y": y_val,
+                    "settled_yes": float(mrow["settled_yes"]) if pd.notna(mrow.get("settled_yes")) else np.nan,
                 })
 
     if not aligned_rows:
@@ -319,6 +346,11 @@ def evaluate_vs_market(
     adf = pd.DataFrame(aligned_rows)
     # Deduplicate if multiple markets mapped to same entity in same race
     adf = adf.groupby(["season", "round", "source", "entity"], as_index=False).first()
+
+    # Audit settlement agreement between exchange `settled_yes` and recomputed F1DB outcome
+    has_settle = adf["settled_yes"].notna()
+    n_settle_checked = int(has_settle.sum())
+    n_settle_disagree = int((adf.loc[has_settle, "settled_yes"].round().astype(int) != adf.loc[has_settle, "y"]).sum()) if n_settle_checked else 0
 
     # For winner/pole/constructor markets, renormalize model & market over the matched runner subset
     # for fair race-level log-loss comparison (when a market only lists top-9 + Other)
@@ -375,6 +407,8 @@ def evaluate_vs_market(
         "price_col": price_col,
         "n_races": int(len(race_ll)),
         "n_runners": int(len(adf)),
+        "n_settlement_checked": n_settle_checked,
+        "n_settlement_disagree": n_settle_disagree,
         "bin_ll_model": round(float(adf["ll_model"].mean()), 5),
         "bin_ll_mkt": round(float(adf["ll_mkt"].mean()), 5),
         "bin_ll_diff": round(float(adf["ll_model"].mean() - adf["ll_mkt"].mean()), 5),
@@ -387,5 +421,180 @@ def evaluate_vs_market(
         "cat_ll_blend50": round(cat_ll_b50, 4) if not np.isnan(cat_ll_b50) else None,
         "brier_model": round(float(adf["brier_model"].mean()), 5),
         "brier_mkt": round(float(adf["brier_mkt"].mean()), 5),
+        **roi_stats,
+    }
+
+
+def evaluate_h2h_vs_market(
+    pred_df: pd.DataFrame,
+    h2h_by_race: dict[tuple[int, int], pd.DataFrame],
+    market_df: pd.DataFrame,
+    price_col: str = "p_pre_race",
+    source_filter: str | None = None,
+    min_overround: float = 0.85,
+    max_overround: float = 1.20,
+) -> dict[str, Any]:
+    """Benchmark coherent pairwise MC H2H probabilities strictly OOS against Polymarket/Kalshi H2H."""
+    mkt = market_df[market_df["market_type"] == "h2h"].copy()
+    if source_filter:
+        mkt = mkt[mkt["source"] == source_filter]
+    fair_col = f"{price_col}_fair"
+    ov_col = f"{price_col}_overround"
+    if mkt.empty or fair_col not in mkt.columns:
+        return {"market_type": "h2h", "price_col": price_col, "n_races": 0, "n_matchups": 0}
+
+    mkt = mkt[mkt[price_col].notna() & mkt[fair_col].notna() & mkt["settled_yes"].notna()].copy()
+    mkt = mkt[(mkt[ov_col] >= min_overround) & (mkt[ov_col] <= max_overround)]
+
+    aligned: list[dict[str, Any]] = []
+    for (s, r, src), mg in mkt.groupby(["season", "round", "source"]):
+        s_i, r_i = int(s), int(r)
+        pg = pred_df[(pred_df["season"] == s_i) & (pred_df["round"] == r_i)]
+        h2h_mat = h2h_by_race.get((s_i, r_i))
+        if pg.empty or h2h_mat is None:
+            continue
+        pos_map = dict(zip(pg["driver_id"].astype(str), pg["position"].astype(int)))
+        for _, mrow in mg.iterrows():
+            da = _match_selection_to_driver(mrow["selection_raw"], pg)
+            db = _match_selection_to_driver(mrow.get("opponent_raw", ""), pg)
+            if not da or not db or da == db:
+                continue
+            if da not in h2h_mat.index or db not in h2h_mat.columns:
+                continue
+            if da not in pos_map or db not in pos_map or pos_map[da] == pos_map[db]:
+                continue
+            p_mod = float(h2h_mat.loc[da, db])
+            p_fair = float(mrow[fair_col])
+            p_raw = float(mrow[price_col])
+            y_pos = 1 if pos_map[da] < pos_map[db] else 0
+            settled = int(round(float(mrow["settled_yes"])))
+            # Canonical pair key so Kalshi 2-row pairs aren't double-counted in LL
+            pair_key = f"{min(da, db)}__{max(da, db)}"
+            # Orient canonical row so driver_1 < driver_2
+            if da < db:
+                aligned.append({
+                    "season": s_i,
+                    "round": r_i,
+                    "source": src,
+                    "pair_key": pair_key,
+                    "driver_a": da,
+                    "driver_b": db,
+                    "p_model": p_mod,
+                    "p_mkt_fair": p_fair,
+                    "p_raw_a": p_raw,
+                    "p_raw_b": 1.0 - p_raw if src == "polymarket" else np.nan,
+                    "y": y_pos,
+                    "settled_yes": settled,
+                    "disagree": int(settled != y_pos),
+                })
+            else:
+                aligned.append({
+                    "season": s_i,
+                    "round": r_i,
+                    "source": src,
+                    "pair_key": pair_key,
+                    "driver_a": db,
+                    "driver_b": da,
+                    "p_model": 1.0 - p_mod,
+                    "p_mkt_fair": 1.0 - p_fair,
+                    "p_raw_a": 1.0 - p_raw if src == "polymarket" else np.nan,
+                    "p_raw_b": p_raw,
+                    "y": 1 - y_pos,
+                    "settled_yes": 1 - settled,
+                    "disagree": int(settled != y_pos),
+                })
+
+    if not aligned:
+        return {"market_type": "h2h", "price_col": price_col, "n_races": 0, "n_matchups": 0}
+
+    raw_df = pd.DataFrame(aligned)
+    # Merge Kalshi A/B raw prices into one canonical row per matchup
+    adf = raw_df.groupby(["season", "round", "source", "pair_key"], as_index=False).agg(
+        driver_a=("driver_a", "first"),
+        driver_b=("driver_b", "first"),
+        p_model=("p_model", "mean"),
+        p_mkt_fair=("p_mkt_fair", "mean"),
+        p_raw_a=("p_raw_a", "mean"),
+        p_raw_b=("p_raw_b", "mean"),
+        y=("y", "first"),
+        settled_yes=("settled_yes", "first"),
+        disagree=("disagree", "max"),
+    )
+    # Fill any single-sided raw price symmetrically from fair
+    adf["p_raw_a"] = adf["p_raw_a"].fillna(adf["p_mkt_fair"])
+    adf["p_raw_b"] = adf["p_raw_b"].fillna(1.0 - adf["p_mkt_fair"])
+
+    n_settle_checked = int(len(adf))
+    n_settle_disagree = int(adf["disagree"].sum())
+
+    # Score strictly on verified-settlement matchups (zero fake wins!)
+    vdf = adf[adf["disagree"] == 0].copy()
+    if vdf.empty:
+        return {"market_type": "h2h", "price_col": price_col, "n_races": 0, "n_matchups": 0}
+
+    vdf["ll_model"] = _binary_logloss(vdf["y"].to_numpy(), vdf["p_model"].to_numpy())
+    vdf["ll_mkt"] = _binary_logloss(vdf["y"].to_numpy(), vdf["p_mkt_fair"].to_numpy())
+    vdf["p_blend50"] = 0.5 * vdf["p_model"] + 0.5 * vdf["p_mkt_fair"]
+    vdf["ll_blend50"] = _binary_logloss(vdf["y"].to_numpy(), vdf["p_blend50"].to_numpy())
+    vdf["brier_model"] = (vdf["p_model"] - vdf["y"]) ** 2
+    vdf["brier_mkt"] = (vdf["p_mkt_fair"] - vdf["y"]) ** 2
+
+    race_ll = vdf.groupby(["season", "round", "source"]).agg(
+        ll_mod=("ll_model", "mean"),
+        ll_mkt=("ll_mkt", "mean"),
+        ll_b50=("ll_blend50", "mean"),
+    )
+    diff_mod = (race_ll["ll_mod"] - race_ll["ll_mkt"]).to_numpy()
+    diff_b50 = (race_ll["ll_b50"] - race_ll["ll_mkt"]).to_numpy()
+
+    # Two-sided H2H betting ROI: bet whichever side (A or B) has positive edge >= thr
+    bet_rows = []
+    for _, row in vdf.iterrows():
+        ea = row["p_model"] - row["p_raw_a"]
+        eb = (1.0 - row["p_model"]) - row["p_raw_b"]
+        if ea >= eb:
+            p_m, p_r, y_b = row["p_model"], row["p_raw_a"], row["y"]
+        else:
+            p_m, p_r, y_b = 1.0 - row["p_model"], row["p_raw_b"], 1 - row["y"]
+        if 0.05 <= p_r <= 0.92:
+            dec = 1.0 / p_r
+            flat_pnl = (dec - 1.0) if y_b == 1 else -1.0
+            kf = float(np.clip((p_m * dec - 1.0) / max(dec - 1.0, 0.05), 0.0, 0.20))
+            bet_rows.append({"edge": p_m - p_r, "flat_pnl": flat_pnl, "qk_stake": 0.25 * kf, "qk_pnl": 0.25 * kf * flat_pnl})
+    bdf = pd.DataFrame(bet_rows)
+    roi_stats: dict[str, Any] = {}
+    for thr in (0.02, 0.03, 0.05):
+        sub = bdf[bdf["edge"] >= thr] if not bdf.empty else pd.DataFrame()
+        n_b = len(sub)
+        if n_b > 0:
+            roi_stats[f"flat_roi_{int(thr*100)}pp"] = round(float(sub["flat_pnl"].mean() * 100.0), 2)
+            roi_stats[f"n_bets_{int(thr*100)}pp"] = int(n_b)
+            roi_stats[f"qk_roi_{int(thr*100)}pp"] = round(float(sub["qk_pnl"].sum() / max(sub["qk_stake"].sum(), 1e-6) * 100.0), 2)
+        else:
+            roi_stats[f"flat_roi_{int(thr*100)}pp"] = None
+            roi_stats[f"n_bets_{int(thr*100)}pp"] = 0
+            roi_stats[f"qk_roi_{int(thr*100)}pp"] = None
+
+    acc_mod = float(((vdf["p_model"] >= 0.5).astype(int) == vdf["y"]).mean())
+    acc_mkt = float(((vdf["p_mkt_fair"] >= 0.5).astype(int) == vdf["y"]).mean())
+
+    return {
+        "market_type": "h2h",
+        "price_col": price_col,
+        "n_races": int(len(race_ll)),
+        "n_matchups": int(len(vdf)),
+        "n_settlement_checked": n_settle_checked,
+        "n_settlement_disagree": n_settle_disagree,
+        "acc_model": round(acc_mod, 4),
+        "acc_mkt": round(acc_mkt, 4),
+        "bin_ll_model": round(float(vdf["ll_model"].mean()), 5),
+        "bin_ll_mkt": round(float(vdf["ll_mkt"].mean()), 5),
+        "bin_ll_diff": round(float(vdf["ll_model"].mean() - vdf["ll_mkt"].mean()), 5),
+        "bin_ll_p": round(_paired_bootstrap_p(diff_mod), 4),
+        "bin_ll_blend50": round(float(vdf["ll_blend50"].mean()), 5),
+        "bin_ll_blend50_diff": round(float(vdf["ll_blend50"].mean() - vdf["ll_mkt"].mean()), 5),
+        "bin_ll_blend50_p": round(_paired_bootstrap_p(diff_b50), 4),
+        "brier_model": round(float(vdf["brier_model"].mean()), 5),
+        "brier_mkt": round(float(vdf["brier_mkt"].mean()), 5),
         **roi_stats,
     }

@@ -1,22 +1,22 @@
 # slipstream — Next Steps
 
-1. **Automated Race-Weekend Post-Qualifying Re-Pricer (March 2027 Bahrain GP):**
-   Wire a Saturday T+15m post-qualifying trigger (pulling OpenF1 confirmed grid +
-   FIA grid penalties + race-day rain forecast via `sportweather`) to re-price
-   GP Winner, Top-Scoring Constructor, and Podium markets automatically into the
-   ITG Value Bets Hub & ntfy alerts.
-2. **OpenF1 Fuel-Corrected Long-Run Stint Pace (`--with-openf1`):**
-   Ingest 2023–2026 OpenF1 stint-level lap times + tyre compounds to test whether
-   fuel/tyre-corrected FP2 long-run pace closes the `+0.0139 LL` gap on Post-FP
-   Qualifying Pole and unlocks live Friday Post-FP edges.
-3. **Pre-Season Testing Pace Anchor (Bahrain Feb 2027):**
-   Add an optional pre-season testing constructor prior update (like early-round
-   reg-reset shock damping) to eliminate the Round 1–5 early-season lag seen
-   in 2026 R1–5.
-4. **Driver H2H & Points Finish (Top 10) OOS Benchmarks:**
-   Extend `ingest_markets.py` to pull Polymarket/Kalshi `KXF1H2H`, `KXF1TOP5`,
-   and `KXF1TOP10` historical candlesticks and benchmark our Plackett-Luce MC
-   simulator's `sim_p_top6` / `sim_p_top10` / H2H derivatives.
-5. **Cloudflare R2 + GitHub Actions Weekly Refresh:**
-   Publish `f1_live_forecasts.json` and `f1_ratings.parquet` to R2 (`inthegame.blog`)
-   after every 2027 Grand Prix alongside `panna`, `bouncer`, `dropshotverse`, and `darts`.
+1. **Live Saturday T+15m Post-Qualifying Automation (March 2027 Bahrain GP):**
+   Wire `scripts/05_weekend_pricer.py` to pull live OpenF1 qualifying results +
+   FIA provisional starting grid penalties + `sportweather` rain forecast
+   automatically 15 minutes after Q3 ends, republish `f1/f1_weekend_forecast.json`
+   via `scripts/06_publish_r2.py --include-weekend`, and alert high-edge GP Winner,
+   Top-Scoring Constructor, Top 10, Podium, and liquid H2H spots to the ITG Hub.
+2. **Pre-Season Testing Pace Anchor (Bahrain Feb 2027):**
+   Add an optional pre-season testing constructor prior update to reduce Round 1–5
+   early-season lag on Thursday opening lines (`pre_weekend` currently trails Thu
+   Open by `+0.010 LL` due to R1–5 reg-reset lag, while beating Thu Open `-0.0037 LL`
+   on R6–23).
+3. **GitHub Actions Weekly Refresh:**
+   Add a scheduled post-GP GitHub Action (Monday 06:00 UTC after every 2027 Grand
+   Prix) that runs `01_ingest_history.py --with-openf1`, `04_live_forecast.py`,
+   and `06_publish_r2.py --refresh` using existing `CLOUDFLARE_ACCOUNT_ID` and
+   `CLOUDFLARE_R2_TOKEN` secrets.
+4. **Live `inthegame.blog/f1` Dashboard Integration:**
+   Consume `f1/f1_live_forecasts.json`, `f1/f1_power_rankings.json`, and
+   `f1/f1_weekend_forecast.json` from `inthegame-data` R2 bucket alongside
+   football, cricket, tennis, and darts pages.

@@ -30,30 +30,37 @@ Built by transferring proven cross-sport modelling lessons from `pannaverse`,
   sd=0.365`; reg-reset `slope=0.799, sd=0.420`), mid-season upgrade drift,
   and full FIA race + sprint scoring.
 
-## Verified OOS Results (2024–2026 vs Polymarket CLOB & Kalshi)
+## Verified OOS Results (v1.1, 2024–2026 vs Polymarket CLOB & Kalshi, 0 Settlement Disagreements)
 
 - **GP Race Winner (Post-Quali vs T-30m Close, `n=54` races / `973` runners):**
-  Beats Closing Market outright (`Bin LL 0.09968 vs 0.10201`; `Cat LL 1.1027 vs 1.1288`;
-  `>=5pp` Flat ROI `+8.8%`, Quarter-Kelly `+22.3%`).
+  Beats Closing Market outright (`Bin LL 0.09951 vs 0.10201`; `Cat LL 1.0996 vs 1.1288`;
+  `>=5pp` Flat ROI `+5.7%`, Quarter-Kelly `+20.8%`).
 - **GP Top-Scoring Constructor (Post-Quali vs T-30m Close, `n=26` races / `267` runners):**
-  Beats Closing Market significantly (`Bin LL 0.11562 vs 0.13683`, `p=0.013`;
-  `Cat LL 0.6962 vs 0.8828`; `0/21` settlement disagreements).
+  Beats Closing Market significantly (`Bin LL 0.11664 vs 0.13683`, `p=0.023`;
+  `Cat LL 0.7032 vs 0.8828`; `0/267` settlement disagreements).
 - **GP Podium Top 3 (Post-Quali vs T-30m Close, `n=21` races / `447` runners):**
   Beats Closing Market on Categorical LL (`0.8698 vs 0.8706`) & 50/50 blend
-  (`0.21532 vs 0.21742`; Flat ROI `+33.4%`, Quarter-Kelly `+31.3%`).
-- **GP Race Winner (Pre-Weekend Thu Open, `n=53` races):**
-  `>=5pp` Flat ROI `+53.9%`, Quarter-Kelly `+63.0%` (beats Thu Open outright
-  on `2026 R6–23` `-0.0037 LL`).
+  (`0.21542 vs 0.21742`; `>=3pp` Flat ROI `+31.3%`, Quarter-Kelly `+30.9%`).
+- **GP Top 5 & Top 10 / Points (Post-Quali vs Kalshi Close, `n=7` races, `0` disagreements):**
+  Top 5 beats Close (`0.21841 vs 0.23076`, `>=3pp` qK `+18.1%`); Top 10 beats Close
+  (`0.32130 vs 0.34449`, 50/50 blend `p=0.013`, `>=3pp` Flat `+25.6%` / qK `+59.0%`).
+- **Driver H2H (Post-Quali vs Polymarket + Kalshi Close, `n=34` races / `552` matchups, `0` disagreements):**
+  Beats Close (`0.59679 vs 0.60785`, Acc `68.7% vs 65.8%`, `>=5pp` Flat `+16.7%` / qK `+19.4%`;
+  holds on liquid `vol>=$1k` non-0.50 quotes `-0.0039 LL`).
+- **GP Race Winner (Post-FP vs Pre-Quali, `n=48` races):**
+  OpenF1 Soft+Long-Run pace cut `-0.00153 LL` (`0.13432 -> 0.13279`); 50/50 blend beats Pre-Quali Market (`0.12870 vs 0.12920`).
 - **Qualifying Pole (Post-FP, `n=32` races):**
-  Market better (`0.13505 vs 0.12113`, `p=0.039`) — honestly gated off live betting.
+  OpenF1 Soft+Long-Run pace cut `-0.00242 LL` (`0.13505 -> 0.13263`), but market remains better (`0.12113`) — honestly gated off live betting.
 
 ## Install & Run
 
 ```powershell
 pip install -e . --no-deps
-python scripts/01_ingest_history.py
+python scripts/01_ingest_history.py --with-openf1
 python scripts/02_ingest_markets.py
 python scripts/03_train_and_benchmark.py
 python scripts/04_live_forecast.py
+python scripts/05_weekend_pricer.py --season 2026 --round 23 --stage post_quali
+python scripts/06_publish_r2.py --refresh
 python -m pytest tests -q
 ```
