@@ -1,0 +1,25 @@
+# Data, caches, and trained models stay out of git (published via Releases / R2)
+data/
+models/
+cache/
+*.parquet
+*.feather
+*.pkl
+*.joblib
+*.xgb
+*.ubj
+*.csv
+*.json.gz
+!model-card.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+.DS_Store
+Thumbs.db
