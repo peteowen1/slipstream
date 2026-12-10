@@ -162,6 +162,43 @@ POLE_STAGE_FEATURES: dict[str, list[str]] = {
 }
 
 
+# Verified untouched-2026 OOS winner (V1_ExpA1_FP2_LR_Deg):
+# Fold 6.0 * within-stint tyre-deg slope into fuel- & compound-adjusted FP2 long-run pace
+# before standardizing into `fp_longrun_z`.
+FP2_LR_DEG_WEIGHT: float = 6.0
+
+
+def compute_fp2_longrun_deg_z(
+    lr_df: pd.DataFrame,
+    gap_col: str = "lr_fuel_comp_gap_pct",
+    deg_col: str = "lr_deg_slope_pct",
+    deg_weight: float = FP2_LR_DEG_WEIGHT,
+) -> pd.DataFrame:
+    """Compute within-race z-score of fuel/compound-adjusted long-run pace + deg_weight * deg_slope.
+
+    Returns a DataFrame with columns ``['season', 'round', 'driver_code', 'fp_lr_deg_z']``.
+    Returns an empty DataFrame cleanly when ``lr_df`` is empty or lacks usable stint data.
+    """
+    out_cols = ["season", "round", "driver_code", "fp_lr_deg_z"]
+    if lr_df.empty or not {"season", "round", "driver_code", gap_col}.issubset(lr_df.columns):
+        return pd.DataFrame(columns=out_cols)
+    sub = lr_df.copy()
+    gap = pd.to_numeric(sub[gap_col], errors="coerce")
+    if deg_col in sub.columns:
+        deg = pd.to_numeric(sub[deg_col], errors="coerce").fillna(0.0)
+    else:
+        deg = pd.Series(0.0, index=sub.index)
+    eff = gap + float(deg_weight) * deg
+    if not eff.notna().any():
+        return pd.DataFrame(columns=out_cols)
+    sub["_eff"] = eff
+    med_e = sub.groupby(["season", "round"])["_eff"].transform("median")
+    sd_e = sub.groupby(["season", "round"])["_eff"].transform("std").clip(lower=0.35)
+    sub["fp_lr_deg_z"] = ((med_e - sub["_eff"]) / sd_e).clip(-3.0, 3.0)
+    agg = sub.groupby(["season", "round", "driver_code"], as_index=False)["fp_lr_deg_z"].mean()
+    return agg[agg["fp_lr_deg_z"].notna()].reset_index(drop=True)
+
+
 def _align_openf1_to_races(
     openf1_df: pd.DataFrame, races_df: pd.DataFrame
 ) -> pd.DataFrame:
@@ -335,6 +372,48 @@ def build_feature_table(
                     df.get("fp_longrun_z", pd.Series(np.nan, index=df.index))
                 )
                 df.drop(columns=["_lr_z"], inplace=True)
+
+            # V1_ExpA1_FP2_LR_Deg: stint >= 5 fuel- & compound-adjusted FP2 (or Sprint FP1)
+            # long-run pace + 6.0 * deg_slope folded into `fp_longrun_z` when present in openf1_practice.
+            if "fp_lr_fuel_comp_gap_pct" in fp_aligned.columns:
+                races_with_fp2 = set(
+                    zip(
+                        fp_aligned.loc[fp_aligned["session_name"] == "Practice 2", "season"],
+                        fp_aligned.loc[fp_aligned["session_name"] == "Practice 2", "round"],
+                    )
+                )
+                is_fp2_or_sprint_fp1 = (fp_aligned["session_name"] == "Practice 2") | (
+                    (fp_aligned["session_name"] == "Practice 1")
+                    & (~pd.Series(list(zip(fp_aligned["season"], fp_aligned["round"])), index=fp_aligned.index).isin(races_with_fp2))
+                )
+                lr_deg_z = compute_fp2_longrun_deg_z(
+                    fp_aligned[is_fp2_or_sprint_fp1],
+                    gap_col="fp_lr_fuel_comp_gap_pct",
+                    deg_col="fp_lr_deg_slope_pct",
+                )
+                if not lr_deg_z.empty:
+                    df = df.merge(lr_deg_z, on=["season", "round", "driver_code"], how="left")
+                    df["fp_longrun_z"] = df["fp_lr_deg_z"].combine_first(
+                        df.get("fp_longrun_z", pd.Series(np.nan, index=df.index))
+                    )
+                    df.drop(columns=["fp_lr_deg_z"], inplace=True)
+
+    # Also fold pre-cached `openf1_fp2_longrun_deg.parquet` (V1_ExpA1_FP2_LR_Deg) when present;
+    # cleanly skipped when absent so `fp_longrun_z` falls back to OpenF1 practice / F1DB / Kalman.
+    fp2_deg_path = RAW / "openf1_fp2_longrun_deg.parquet"
+    if fp2_deg_path.exists():
+        fp2_lr_aligned = _align_openf1_to_races(pd.read_parquet(fp2_deg_path), races_df)
+        lr_deg_z = compute_fp2_longrun_deg_z(
+            fp2_lr_aligned,
+            gap_col="lr_fuel_comp_gap_pct",
+            deg_col="lr_deg_slope_pct",
+        )
+        if not lr_deg_z.empty:
+            df = df.merge(lr_deg_z, on=["season", "round", "driver_code"], how="left")
+            df["fp_longrun_z"] = df["fp_lr_deg_z"].combine_first(
+                df.get("fp_longrun_z", pd.Series(np.nan, index=df.index))
+            )
+            df.drop(columns=["fp_lr_deg_z"], inplace=True)
 
     for col in ("fp2_z", "fp3_z", "fp_wavg_z", "fp_longrun_z", "fp_has_data", "sprint_pace_z", "sprint_has_data"):
         if col not in df.columns:
