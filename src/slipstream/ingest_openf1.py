@@ -113,6 +113,94 @@ def _attach_stints(laps_df: pd.DataFrame, stints: list[dict[str, Any]]) -> pd.Da
     return df
 
 
+def compute_stint_longrun_deg(
+    df: pd.DataFrame,
+    sess_best: float,
+    comp_delta: dict[str, float] | None = None,
+    min_stint_len: int = 5,
+    fuel_pct_per_lap: float = 0.050,
+) -> tuple[dict[Any, dict[str, float]], float]:
+    """Compute stint >= 5 fuel- & compound-adjusted long-run pace and tyre-deg slope.
+
+    Returns ``(stats_by_driver_number, session_q10_ref_fuel_comp)``.
+    Cleanly returns ``({}, nan)`` whenever OpenF1 stint metadata is absent or insufficient.
+    """
+    required = {"driver_number", "lap_duration", "stint_len", "stint_number", "lap_in_stint", "is_stint_in_lap", "compound"}
+    if df.empty or not required.issubset(df.columns) or not np.isfinite(sess_best) or sess_best <= 0.0:
+        return {}, np.nan
+
+    work = df.copy()
+    if "gap_pct_raw" not in work.columns:
+        work["gap_pct_raw"] = (work["lap_duration"] - sess_best) / sess_best * 100.0
+    cmap = dict(DEFAULT_COMPOUND_DELTA_PCT)
+    if comp_delta:
+        cmap.update(comp_delta)
+    comp_off = work["compound"].astype(str).str.upper().map(cmap).fillna(0.65)
+    work["gap_pct_comp"] = work["gap_pct_raw"] - comp_off
+
+    lr = work[
+        (work["stint_len"] >= float(min_stint_len))
+        & (~work["is_stint_in_lap"].astype(bool))
+        & (work["lap_in_stint"] >= 1.0)
+        & (work["lap_duration"] >= sess_best * 1.012)
+        & (work["lap_duration"] <= sess_best * 1.095)
+        & (~work["compound"].astype(str).str.upper().isin(["INTERMEDIATE", "WET"]))
+    ].copy()
+    if lr.empty:
+        return {}, np.nan
+
+    # Trim per-stint slow traffic outlier laps (> stint_median + 1.8% or < stint_median - 1.5%)
+    st_med = lr.groupby(["driver_number", "stint_number"])["gap_pct_raw"].transform("median")
+    lr = lr[(lr["gap_pct_raw"] <= st_med + 1.8) & (lr["gap_pct_raw"] >= st_med - 1.5)].copy()
+    if lr.empty:
+        return {}, np.nan
+
+    stint_stats: dict[Any, dict[str, float]] = {}
+    for dnum, dgrp in lr.groupby("driver_number"):
+        st_fuel_meds: list[float] = []
+        st_slopes: list[tuple[float, float]] = []
+        st_weights: list[float] = []
+        n_lr_laps = 0
+        for _, sgrp in dgrp.groupby("stint_number"):
+            if len(sgrp) < 4:
+                continue
+            n_lr_laps += len(sgrp)
+            slen = float(sgrp["stint_len"].iloc[0])
+            x = sgrp["lap_in_stint"].to_numpy(dtype=float)
+            y_raw = sgrp["gap_pct_raw"].to_numpy(dtype=float)
+            y_comp = sgrp["gap_pct_comp"].to_numpy(dtype=float)
+            rem = np.clip(slen - 1.0 - x, 0.0, 25.0)
+            y_fuel_comp = y_comp - float(fuel_pct_per_lap) * rem
+
+            w = float(len(sgrp))
+            st_fuel_meds.append(float(np.median(y_fuel_comp)))
+            st_weights.append(w)
+
+            xc = x - x.mean()
+            denom = float(np.dot(xc, xc))
+            if denom >= 6.0:
+                slope = float(np.dot(xc, y_raw - y_raw.mean()) / denom)
+                st_slopes.append((float(np.clip(slope, -0.35, 0.55)), w))
+
+        if st_weights:
+            ws = np.array(st_weights, dtype=float)
+            ws = ws / ws.sum()
+            deg_slope = np.nan
+            if st_slopes:
+                sw = np.array([b for _, b in st_slopes], dtype=float)
+                sv = np.array([a for a, _ in st_slopes], dtype=float)
+                deg_slope = float(np.dot(sv, sw) / sw.sum())
+            stint_stats[dnum] = {
+                "lr_fuel_comp_med": float(np.dot(st_fuel_meds, ws)),
+                "lr_deg_slope": deg_slope,
+                "lr_n_laps": float(n_lr_laps),
+            }
+
+    vals = [v["lr_fuel_comp_med"] for v in stint_stats.values() if np.isfinite(v["lr_fuel_comp_med"])]
+    ref_fuel = float(np.percentile(vals, 10)) if len(vals) >= 4 else np.nan
+    return stint_stats, ref_fuel
+
+
 def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
     """Fetch laps, stints & drivers for a single practice / sprint-quali session; compute rich telemetry pace."""
     skey = sess["session_key"]
@@ -289,6 +377,9 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         stint_lr_best = np.nan
 
+    # Verified OOS V1_ExpA1_FP2_LR_Deg: stint >= 5 fuel/compound-adjusted median pace + OLS tyre-deg slope
+    lr_deg_stats, ref_fuel_deg = compute_stint_longrun_deg(df, sess_best=sess_best, comp_delta=comp_delta, min_stint_len=5)
+
     rows = []
     for dnum, grp in df.groupby("driver_number"):
         code = drv_map.get(dnum, "")
@@ -346,6 +437,10 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
         else:
             slr_gap_pct = np.nan
 
+        ld_s = lr_deg_stats.get(dnum)
+        lr_fuel_deg_gap = (ld_s["lr_fuel_comp_med"] - ref_fuel_deg) if (ld_s and not np.isnan(ref_fuel_deg)) else np.nan
+        lr_deg_slope = ld_s["lr_deg_slope"] if (ld_s and not np.isnan(ld_s["lr_deg_slope"])) else np.nan
+
         best_idx = grp["lap_duration"].idxmin()
         best_comp = str(grp.loc[best_idx, "compound"] or "")
         best_t = grp.loc[best_idx, "t_min"]
@@ -387,6 +482,8 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
             "fp_longrun_laps": int(len(dlr)),
             "fp_stint_lr_gap_pct": round(min(max(slr_gap_pct, -1.5), 6.0), 4) if not np.isnan(slr_gap_pct) else np.nan,
             "fp_stint_lr_laps": int(len(dslr)),
+            "fp_lr_fuel_comp_gap_pct": round(float(np.clip(lr_fuel_deg_gap, -2.0, 8.0)), 4) if not np.isnan(lr_fuel_deg_gap) else np.nan,
+            "fp_lr_deg_slope_pct": round(float(lr_deg_slope), 5) if not np.isnan(lr_deg_slope) else np.nan,
         })
     return rows
 
