@@ -33,7 +33,7 @@ import pandas as pd
 from scipy.stats import norm
 
 from .circuits import canonical_constructor
-from .features import STAGE_FEATURES
+from .features import POLE_STAGE_FEATURES, STAGE_FEATURES
 from .models import ConditionalLogitRaceModel, ResidualXGBRaceModel, simulate_race_markets
 from .paths import MARKETS
 
@@ -113,6 +113,7 @@ def walk_forward_predict(
     retrain_every_rounds: int = 4,
     feature_cols_override: list[str] | None = None,
     return_h2h: bool = False,
+    oof_temp: bool = False,
 ) -> pd.DataFrame | tuple[pd.DataFrame, dict[tuple[int, int], pd.DataFrame]]:
     """Run strictly causal walk-forward predictions across `eval_seasons`.
 
@@ -123,7 +124,12 @@ def walk_forward_predict(
     if target == "pole" and stage == "post_quali":
         raise ValueError("LEAKAGE GUARD: Cannot predict Qualifying Pole using post_quali features!")
 
-    fcols = list(feature_cols_override) if feature_cols_override is not None else STAGE_FEATURES[stage]
+    if feature_cols_override is not None:
+        fcols = list(feature_cols_override)
+    elif target == "pole" and all(c in feat_df.columns for c in POLE_STAGE_FEATURES[stage]):
+        fcols = list(POLE_STAGE_FEATURES[stage])
+    else:
+        fcols = list(STAGE_FEATURES[stage])
     rank_col = "quali_pos" if target == "pole" else "position"
     target_col = "y_pole" if target == "pole" else "y_win"
 
@@ -139,6 +145,8 @@ def walk_forward_predict(
     h2h_by_race: dict[tuple[int, int], pd.DataFrame] = {}
     cl_model: ConditionalLogitRaceModel | None = None
     res_model: ResidualXGBRaceModel | None = None
+    cached_oof_tau: float | None = None
+    last_oof_season: int | None = None
 
     for idx_r, (s, r) in enumerate(eval_races):
         s_i, r_i = int(s), int(r)
@@ -151,6 +159,15 @@ def walk_forward_predict(
                 l2_reg=l2_reg,
                 pl_top_k=pl_top_k,
             ).fit(train_df, rank_col=rank_col, target_col=target_col)
+            if oof_temp:
+                if last_oof_season != s_i or cached_oof_tau is None:
+                    tr_prev = df[(df["season"] >= 2010) & (df["season"] < s_i)].copy()
+                    cached_oof_tau = cl_model.calibrate_temperature_oof(
+                        tr_prev, rank_col=rank_col, target_col=target_col, n_cal_seasons=4
+                    )
+                    last_oof_season = s_i
+                else:
+                    cl_model.temp_ = cached_oof_tau
             if xgb_weight > 0:
                 res_model = ResidualXGBRaceModel(
                     feature_cols=fcols,
@@ -395,6 +412,17 @@ def evaluate_vs_market(
             roi_stats[f"flat_roi_{int(thr*100)}pp"] = None
             roi_stats[f"n_bets_{int(thr*100)}pp"] = 0
             roi_stats[f"qk_roi_{int(thr*100)}pp"] = None
+
+    # Cap <= $8 odds (p_mkt_raw >= 0.125) ROI at >= 3pp edge (prevents longshot tail noise!)
+    cap8 = tradable[(tradable["p_mkt_raw"] >= 0.125) & (tradable["edge"] >= 0.03)]
+    if len(cap8) > 0:
+        roi_stats["flat_roi_cap8_3pp"] = round(float(cap8["flat_pnl"].mean() * 100.0), 2)
+        roi_stats["qk_roi_cap8_3pp"] = round(float(cap8["qk_pnl"].sum() / max(cap8["qk_stake"].sum(), 1e-6) * 100.0), 2)
+        roi_stats["n_bets_cap8_3pp"] = int(len(cap8))
+    else:
+        roi_stats["flat_roi_cap8_3pp"] = None
+        roi_stats["qk_roi_cap8_3pp"] = None
+        roi_stats["n_bets_cap8_3pp"] = 0
 
     # Winner-only race-level categorical NLL (only on races where actual winner is in matched set)
     win_races = adf[adf["y"] == 1]

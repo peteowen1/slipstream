@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .circuits import get_circuit_profile
-from .features import STAGE_FEATURES, build_feature_table
+from .features import POLE_STAGE_FEATURES, STAGE_FEATURES, build_feature_table
 from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid
 from .models import ConditionalLogitRaceModel, simulate_race_markets
 from .paths import PROCESSED, ensure_dirs
@@ -173,6 +173,47 @@ def _build_upcoming_race_df(
     df["fp_wavg_rel_top"] = df["fp_wavg_z"] - float(df["fp_wavg_z"].max())
     df["fp_car_wavg_z"] = df.groupby("constructor_lineage")["fp_wavg_z"].transform("max")
     df["fp_vs_prior_surprise"] = df["fp_wavg_z"] - df["comb_q_mu_rel_mean"]
+
+    # Pole v1.2 state-space & physical FP fallbacks for upcoming live races
+    df["pair_q_mu"] = df["comb_q_mu"]
+    df["pair_q_fast"] = df["car_q_fast"] + df["drv_q_mu"]
+    df["pair_q_phys"] = df["comb_q_mu"] * 0.45 - 0.8
+    df["car_q_peak_mu"] = df["car_q_mu"]
+    df["car_q_peak_fast"] = df["car_q_fast"]
+    df["car_q_peak_phys"] = df["car_q_mu"] * 0.45 - 0.8
+    df["comb_q_fast_pure"] = df["car_q_fast"] + df["drv_q_mu"] + df["car_circ_aff"] + df["drv_circ_aff"]
+    df["comb_peak_q"] = df["car_q_mu"] + 0.325 * df["drv_q_vs_teammate"]
+    df["car_recent_poles"] = 0.0
+    df["car_recent_fr"] = 0.0
+    df["drv_tm_q_fast"] = 0.5 * df["drv_q_vs_teammate"]
+    df["drv_tm_q_slow"] = 0.5 * df["drv_q_vs_teammate"]
+    df["drv_recent_poles"] = df["drv_recent_wins"]
+    df["drv_recent_fr"] = df["drv_recent_podiums"] * 0.6
+    df["drv_circ_q_hist"] = df["drv_circ_aff"]
+    df["is_reg_reset_early"] = 0.0
+    for col in ("pair_q_mu", "pair_q_fast", "pair_q_phys", "car_q_peak_mu", "car_q_peak_fast", "comb_peak_q", "comb_q_fast_pure"):
+        df[f"{col}_rel_top"] = df[col] - float(df[col].max())
+
+    df["fp_z10_wavg"] = df["fp_wavg_z"]
+    df["fp_final_z10"] = df["fp3_z"]
+    df["fp_gap_t3_wavg"] = df["fp_wavg_rel_top"] * 0.45
+    df["fp_final_gap_t3"] = (df["fp3_z"] - float(df["fp3_z"].max())) * 0.45
+    for col in ("fp_z10_wavg", "fp_final_z10", "fp_gap_t3_wavg", "fp_final_gap_t3"):
+        df[f"{col}_rel_top"] = df[col] - float(df[col].max())
+    df["fp_exp_p1"] = np.exp(df["fp_final_gap_t3_rel_top"].clip(-4.0, 0.0) / 0.35)
+    df["fp_wavg_exp_p1"] = np.exp(df["fp_gap_t3_wavg_rel_top"].clip(-4.0, 0.0) / 0.35)
+    df["fp_z10_car_best"] = df.groupby("constructor_lineage")["fp_z10_wavg"].transform("max")
+    tm_fp = df.groupby("constructor_lineage")["fp_z10_wavg"].transform("mean")
+    df["fp_z10_vs_tm"] = 2.0 * (df["fp_z10_wavg"] - tm_fp)
+    df["fp3_vs_fp2_z10_gain"] = (df["fp3_z"] - df["fp2_z"]).clip(-2.0, 2.0)
+    df["car_fp_surprise"] = (df["fp_z10_car_best"] - float(df["fp_z10_car_best"].median())) - df["car_q_peak_mu"]
+    df["drv_fp_surprise"] = df["fp_z10_wavg"] - df["pair_q_mu"]
+    var_eff = np.maximum(df["car_q_var"].to_numpy(dtype=float) - 0.10, 0.02)
+    w_fp_dyn = np.clip(var_eff / (var_eff + 0.55), 0.10, 0.78)
+    df["bayes_fused_q"] = (1.0 - w_fp_dyn) * df["pair_q_mu"] + w_fp_dyn * df["fp_z10_wavg"]
+    df["bayes_fused_q_rel_top"] = df["bayes_fused_q"] - float(df["bayes_fused_q"].max())
+    df["fp_x_reg_reset"] = 0.0
+    df["fp_gap_x_reg_reset"] = 0.0
     return df
 
 
@@ -333,6 +374,20 @@ def price_race_weekend(
     u_race = model.predict_utility(race_df)
     p_win_exact = model.predict_proba(race_df)
 
+    # For pre-qualifying stages (`pre_weekend` / `post_fp`), also compute strictly zero-leakage Pole odds!
+    p_pole_map: dict[str, float] = {}
+    if stage in POLE_STAGE_FEATURES:
+        pole_cols = [c for c in POLE_STAGE_FEATURES[stage] if c in train_df.columns and c in race_df.columns]
+        pole_l2 = 80.0 if stage == "pre_weekend" else 25.0
+        pole_model = ConditionalLogitRaceModel(
+            feature_cols=pole_cols,
+            l2_reg=pole_l2,
+            pl_top_k=pl_top_k,
+        ).fit(train_df, rank_col="quali_pos", target_col="y_pole")
+        pole_model.calibrate_temperature_oof(train_df, rank_col="quali_pos", target_col="y_pole", n_cal_seasons=4)
+        p_pole_arr = pole_model.predict_proba(race_df)
+        p_pole_map = dict(zip(race_df["driver_id"].astype(str), p_pole_arr.astype(float)))
+
     sim_df, h2h_df = simulate_race_markets(
         race_df,
         utilities=u_race,
@@ -377,6 +432,10 @@ def price_race_weekend(
             "exp_pts": round(float(r["sim_exp_pts"]), 2),
             "est_dnf_prob": round(float(r["est_dnf_prob"]), 4),
         }
+        if p_pole_map:
+            ppole = float(p_pole_map.get(str(r["driver_id"]), 0.0))
+            rec["p_pole"] = round(ppole, 5)
+            rec["fair_pole_odds"] = round(1.0 / max(ppole, 1e-4), 2)
         if is_replay and "actual_pos" in r:
             rec["actual_pos"] = int(r["actual_pos"])
         drivers_out.append(rec)
@@ -385,7 +444,7 @@ def price_race_weekend(
     con_rows = []
     for cid, grp in sim_df.groupby("constructor_lineage"):
         ptc = float(grp["sim_p_top_constructor"].iloc[0])
-        con_rows.append({
+        crec: dict[str, Any] = {
             "constructor_lineage": str(cid),
             "constructor_name": str(grp["constructor_name"].iloc[0]),
             "drivers": grp["driver_code"].astype(str).tolist(),
@@ -393,11 +452,27 @@ def price_race_weekend(
             "fair_odds": round(1.0 / max(ptc, 1e-4), 2),
             "p_any_win": round(float(grp["sim_p_win"].sum()), 5),
             "exp_pts": round(float(grp["sim_exp_pts"].sum()), 2),
-        })
+        }
+        if p_pole_map:
+            cpole = sum(float(p_pole_map.get(str(d), 0.0)) for d in grp["driver_id"].astype(str))
+            crec["p_constructor_pole"] = round(cpole, 5)
+            crec["fair_pole_odds"] = round(1.0 / max(cpole, 1e-4), 2)
+        con_rows.append(crec)
     con_rows.sort(key=lambda x: (-x["p_top_constructor"], -x["exp_pts"]))
 
     h2h_pairs = _extract_top_h2h_pairs(sim_df, h2h_df, max_cross_pairs=10)
     prof = get_circuit_profile(circuit_id)
+
+    coherence: dict[str, float] = {
+        "sum_p_win": round(float(sim_df["sim_p_win"].sum()), 4),
+        "sum_p_top_constructor": round(sum(c["p_top_constructor"] for c in con_rows), 4),
+        "sum_p_podium": round(float(sim_df["sim_p_podium"].sum()), 4),
+        "sum_p_top5": round(float(sim_df["sim_p_top5"].sum()), 4),
+        "sum_p_top6": round(float(sim_df["sim_p_top6"].sum()), 4),
+        "sum_p_top10": round(float(sim_df["sim_p_top10"].sum()), 4),
+    }
+    if p_pole_map:
+        coherence["sum_p_pole"] = round(float(sum(p_pole_map.values())), 4)
 
     payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -418,14 +493,7 @@ def price_race_weekend(
         "is_wet": round(wet_used, 3),
         "n_sims": int(n_sims),
         "n_train_races": n_train_races,
-        "coherence": {
-            "sum_p_win": round(float(sim_df["sim_p_win"].sum()), 4),
-            "sum_p_top_constructor": round(sum(c["p_top_constructor"] for c in con_rows), 4),
-            "sum_p_podium": round(float(sim_df["sim_p_podium"].sum()), 4),
-            "sum_p_top5": round(float(sim_df["sim_p_top5"].sum()), 4),
-            "sum_p_top6": round(float(sim_df["sim_p_top6"].sum()), 4),
-            "sum_p_top10": round(float(sim_df["sim_p_top10"].sum()), 4),
-        },
+        "coherence": coherence,
         "drivers": drivers_out,
         "constructors": con_rows,
         "h2h_pairs": h2h_pairs,

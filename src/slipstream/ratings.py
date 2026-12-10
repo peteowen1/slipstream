@@ -556,3 +556,179 @@ class F1KalmanEngine:
         out["drv_q_vs_teammate"] = 2.0 * (out["drv_q_mu"] - tm_mean)
 
         return out
+
+
+def compute_pole_state_features(df_in: pd.DataFrame) -> pd.DataFrame:
+    """Strictly pre-race qualifying state-space features (zero leakage by construction).
+
+    Solves two F1-specific qualifying blind spots in standard additive car+driver ratings:
+      1. Faster-teammate ceiling (`car_q_peak_mu` / `car_q_peak_fast` / `car_q_peak_phys`):
+         A constructor's true 1-lap ceiling is shown by its faster car (~75% max + 25% mean),
+         preventing a struggling #2 seat (e.g. Red Bull 2024-2025) from dragging down the #1 car.
+      2. Driver-constructor pair state (`pair_q_mu` / `pair_q_fast` / `pair_q_phys`) +
+         adaptive fast teammate H2H (`drv_tm_q_fast`, faster alpha for early pairings/rookies) +
+         pole/front-row EWMAs & driver-circuit qualifying residual history (`drv_circ_q_hist`).
+
+    Every snapshot for `(season, round)` is recorded STRICTLY BEFORE observing `(season, round)`.
+    """
+    from scipy.stats import norm
+
+    df = df_in.sort_values(["season", "round", "driver_id"]).reset_index(drop=True)
+    qgap = pd.to_numeric(df.get("quali_gap_pct"), errors="coerce")
+    qpos = pd.to_numeric(df.get("quali_pos"), errors="coerce").fillna(df["grid"]).clip(1, 22)
+    t3_gap = df.groupby(["season", "round"])["quali_gap_pct"].transform(
+        lambda s: s.dropna().nsmallest(min(3, int(s.notna().sum()))).median() if s.notna().sum() >= 3 else np.nan
+    )
+    n_race = df.groupby(["season", "round"])["driver_id"].transform("count").clip(lower=2)
+    probit_q = pd.Series(
+        norm.ppf(((n_race - qpos + 0.625) / (n_race + 0.25)).clip(0.01, 0.99)),
+        index=df.index,
+    )
+    med_q = df.groupby(["season", "round"])["quali_gap_pct"].transform("median")
+    iqr_q = df.groupby(["season", "round"])["quali_gap_pct"].transform(
+        lambda s: max(float(s.quantile(0.75) - s.quantile(0.25)) / 1.349, 0.35) if s.notna().sum() >= 6 else 0.5
+    )
+    z_q = ((med_q - qgap) / iqr_q).clip(-3.0, 3.0).fillna(probit_q)
+    phys_q = (t3_gap - qgap).clip(-3.5, 1.0).fillna(probit_q * 0.55 - 0.8)
+
+    pair_q_slow: dict[tuple[str, str], float] = {}
+    pair_q_fast: dict[tuple[str, str], float] = {}
+    pair_q_phys: dict[tuple[str, str], float] = {}
+    pair_starts: dict[tuple[str, str], int] = {}
+
+    car_q_peak_slow: dict[str, float] = {}
+    car_q_peak_fast: dict[str, float] = {}
+    car_q_peak_phys: dict[str, float] = {}
+    car_recent_poles: dict[str, float] = {}
+    car_recent_fr: dict[str, float] = {}
+
+    drv_tm_fast: dict[str, float] = {}
+    drv_tm_slow: dict[str, float] = {}
+    drv_recent_poles: dict[str, float] = {}
+    drv_recent_fr: dict[str, float] = {}
+    drv_circ_q: dict[tuple[str, str], tuple[float, float]] = {}
+
+    last_season: int | None = None
+    extra_rows: list[dict[str, Any]] = []
+
+    for (season, rnd), grp in df.groupby(["season", "round"], sort=True):
+        s_i, r_i = int(season), int(rnd)
+        if last_season is not None and s_i > last_season:
+            reg_mag = MAJOR_REG_RESET_YEARS.get(s_i, 0.0)
+            car_keep = 0.68 * (1.0 - reg_mag * 0.82)
+            for k in list(car_q_peak_slow):
+                car_q_peak_slow[k] *= car_keep
+                car_q_peak_fast[k] = car_q_peak_slow[k]
+                car_q_peak_phys[k] *= car_keep
+                car_recent_poles[k] *= car_keep
+                car_recent_fr[k] *= car_keep
+            for k in list(pair_q_slow):
+                pk_keep = 0.72 * (1.0 - reg_mag * 0.72)
+                pair_q_slow[k] *= pk_keep
+                pair_q_fast[k] = pair_q_slow[k]
+                pair_q_phys[k] *= pk_keep
+            for k in list(drv_tm_fast):
+                drv_tm_fast[k] *= 0.90
+                drv_tm_slow[k] *= 0.95
+                drv_recent_poles[k] *= 0.75 * (1.0 - reg_mag * 0.50)
+                drv_recent_fr[k] *= 0.75 * (1.0 - reg_mag * 0.50)
+        last_season = s_i
+        is_reg_r1 = 1.0 if (MAJOR_REG_RESET_YEARS.get(s_i, 0.0) >= 0.8 and r_i <= 2) else 0.0
+
+        # 1. Record strictly pre-race snapshots BEFORE updating with this race!
+        for idx, row in grp.iterrows():
+            did = str(row["driver_id"])
+            cid = str(row["constructor_lineage"])
+            circ = str(row["circuit_id"])
+            pk = (did, cid)
+            p_n = pair_starts.get(pk, 0)
+            prior_fb = float(row["comb_q_mu"])
+            alpha_p = p_n / (p_n + 3.0)
+            pq_s = alpha_p * pair_q_slow.get(pk, prior_fb) + (1.0 - alpha_p) * prior_fb
+            pq_f = alpha_p * pair_q_fast.get(pk, prior_fb) + (1.0 - alpha_p) * prior_fb
+            pq_p = pair_q_phys.get(pk, prior_fb * 0.45 - 0.8)
+
+            cp_s = car_q_peak_slow.get(cid, float(row["car_q_mu"]))
+            cp_f = car_q_peak_fast.get(cid, float(row["car_q_fast"]))
+            cp_p = car_q_peak_phys.get(cid, float(row["car_q_mu"]) * 0.45 - 0.8)
+
+            dc_sum, dc_n = drv_circ_q.get((did, circ), (0.0, 0.0))
+            dc_aff = dc_sum / (dc_n + 4.0)
+
+            extra_rows.append({
+                "_idx": idx,
+                "pair_q_mu": pq_s,
+                "pair_q_fast": pq_f,
+                "pair_q_phys": pq_p,
+                "car_q_peak_mu": cp_s,
+                "car_q_peak_fast": cp_f,
+                "car_q_peak_phys": cp_p,
+                "car_recent_poles": car_recent_poles.get(cid, 0.0),
+                "car_recent_fr": car_recent_fr.get(cid, 0.0),
+                "drv_tm_q_fast": drv_tm_fast.get(did, float(row["drv_q_vs_teammate"]) * 0.5),
+                "drv_tm_q_slow": drv_tm_slow.get(did, float(row["drv_q_vs_teammate"]) * 0.5),
+                "drv_recent_poles": drv_recent_poles.get(did, 0.0),
+                "drv_recent_fr": drv_recent_fr.get(did, 0.0),
+                "drv_circ_q_hist": dc_aff,
+                "is_reg_reset_early": is_reg_r1,
+                "comb_q_fast_pure": float(row["car_q_fast"]) + float(row["drv_q_mu"]) + float(row["car_circ_aff"]) + float(row["drv_circ_aff"]),
+                "comb_peak_q": cp_s + drv_tm_fast.get(did, 0.0) * 0.65,
+            })
+
+        # 2. Update states strictly AFTER race qualifying completes!
+        for cid, cgrp in grp.groupby("constructor_lineage"):
+            cid_s = str(cid)
+            c_zq = z_q.loc[cgrp.index].dropna()
+            c_pq = phys_q.loc[cgrp.index].dropna()
+            if not c_zq.empty:
+                peak_z = 0.75 * float(c_zq.max()) + 0.25 * float(c_zq.mean())
+                peak_p = 0.75 * float(c_pq.max()) + 0.25 * float(c_pq.mean())
+                car_q_peak_slow[cid_s] = 0.72 * car_q_peak_slow.get(cid_s, peak_z) + 0.28 * peak_z
+                car_q_peak_fast[cid_s] = 0.42 * car_q_peak_fast.get(cid_s, peak_z) + 0.58 * peak_z
+                car_q_peak_phys[cid_s] = 0.68 * car_q_peak_phys.get(cid_s, peak_p) + 0.32 * peak_p
+            has_pole = 1.0 if (qpos.loc[cgrp.index] <= 1.0).any() else 0.0
+            has_fr = 1.0 if (qpos.loc[cgrp.index] <= 2.0).any() else 0.0
+            car_recent_poles[cid_s] = 0.80 * car_recent_poles.get(cid_s, 0.0) + 0.20 * has_pole
+            car_recent_fr[cid_s] = 0.80 * car_recent_fr.get(cid_s, 0.0) + 0.20 * has_fr
+
+            if len(cgrp) == 2:
+                i0, i1 = cgrp.index[0], cgrp.index[1]
+                d0, d1 = str(cgrp.loc[i0, "driver_id"]), str(cgrp.loc[i1, "driver_id"])
+                z0, z1 = z_q.loc[i0], z_q.loc[i1]
+                if pd.notna(z0) and pd.notna(z1):
+                    diff = float(np.clip(z0 - z1, -1.2, 1.2))
+                    n0, n1 = pair_starts.get((d0, cid_s), 0), pair_starts.get((d1, cid_s), 0)
+                    a0 = 0.40 if n0 < 12 else 0.26
+                    a1 = 0.40 if n1 < 12 else 0.26
+                    drv_tm_fast[d0] = (1.0 - a0) * drv_tm_fast.get(d0, 0.0) + a0 * (0.5 * diff)
+                    drv_tm_fast[d1] = (1.0 - a1) * drv_tm_fast.get(d1, 0.0) + a1 * (-0.5 * diff)
+                    drv_tm_slow[d0] = 0.90 * drv_tm_slow.get(d0, 0.0) + 0.10 * (0.5 * diff)
+                    drv_tm_slow[d1] = 0.90 * drv_tm_slow.get(d1, 0.0) + 0.10 * (-0.5 * diff)
+
+        for idx, row in grp.iterrows():
+            did = str(row["driver_id"])
+            cid_s = str(row["constructor_lineage"])
+            circ = str(row["circuit_id"])
+            pk = (did, cid_s)
+            zv = float(z_q.loc[idx])
+            pv = float(phys_q.loc[idx])
+            n_prev = pair_starts.get(pk, 0)
+            a_slow = 0.45 if (n_prev < 3 or is_reg_r1 > 0.5) else 0.26
+            a_fast = 0.65 if (n_prev < 3 or is_reg_r1 > 0.5) else 0.50
+            pair_q_slow[pk] = (1.0 - a_slow) * pair_q_slow.get(pk, zv) + a_slow * zv
+            pair_q_fast[pk] = (1.0 - a_fast) * pair_q_fast.get(pk, zv) + a_fast * zv
+            pair_q_phys[pk] = (1.0 - a_slow) * pair_q_phys.get(pk, pv) + a_slow * pv
+            pair_starts[pk] = n_prev + 1
+
+            qp = float(qpos.loc[idx])
+            drv_recent_poles[did] = 0.82 * drv_recent_poles.get(did, 0.0) + 0.18 * (1.0 if qp <= 1.0 else 0.0)
+            drv_recent_fr[did] = 0.82 * drv_recent_fr.get(did, 0.0) + 0.18 * (1.0 if qp <= 2.0 else 0.0)
+            resid = float(np.clip(zv - float(row["comb_q_mu"]), -1.5, 1.5))
+            s_old, n_old = drv_circ_q.get((did, circ), (0.0, 0.0))
+            drv_circ_q[(did, circ)] = (s_old * 0.85 + resid, n_old * 0.85 + 1.0)
+
+    edf = pd.DataFrame(extra_rows).set_index("_idx").sort_index()
+    out = pd.concat([df, edf], axis=1)
+    for col in ("pair_q_mu", "pair_q_fast", "pair_q_phys", "car_q_peak_mu", "car_q_peak_fast", "comb_peak_q", "comb_q_fast_pure"):
+        out[f"{col}_rel_top"] = out[col] - out.groupby(["season", "round"])[col].transform("max")
+    return out

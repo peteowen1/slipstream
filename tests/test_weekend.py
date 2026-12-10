@@ -103,6 +103,22 @@ def test_weekend_pricer_live_2027_with_grid_overrides(tmp_path: Path):
     assert abs(res["coherence"]["sum_p_win"] - 1.0) < 1e-3
 
 
+def test_weekend_pricer_post_fp_emits_coherent_pole_probs():
+    res = price_race_weekend(
+        season=2026,
+        round_num=10,
+        stage="post_fp",
+        n_sims=2000,
+        seed=42,
+        save=False,
+    )
+    assert res["stage"] == "post_fp"
+    assert abs(res["coherence"]["sum_p_pole"] - 1.0) < 1e-3
+    assert all("p_pole" in d and "fair_pole_odds" in d for d in res["drivers"])
+    con_pole_sum = sum(c["p_constructor_pole"] for c in res["constructors"])
+    assert abs(con_pole_sum - 1.0) < 1e-3
+
+
 def test_r2_prefix_safety_guard(tmp_path: Path, monkeypatch):
     import importlib.util
 

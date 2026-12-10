@@ -114,7 +114,7 @@ def _attach_stints(laps_df: pd.DataFrame, stints: list[dict[str, Any]]) -> pd.Da
 
 
 def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
-    """Fetch laps, stints & drivers for a single practice session; compute tyre- & fuel-corrected pace."""
+    """Fetch laps, stints & drivers for a single practice / sprint-quali session; compute rich telemetry pace."""
     skey = sess["session_key"]
     drivers = _get_openf1("drivers", {"session_key": skey})
     laps = _get_openf1("laps", {"session_key": skey})
@@ -127,15 +127,31 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
         for d in drivers
         if d.get("driver_number") is not None
     }
-    df = pd.DataFrame(laps)
-    if "lap_duration" not in df.columns or "driver_number" not in df.columns:
+    raw_df = pd.DataFrame(laps)
+    if "lap_duration" not in raw_df.columns or "driver_number" not in raw_df.columns:
         return []
-    df = _attach_stints(df, stints)
-    df = df[df["lap_duration"].notna()].copy()
-    df["lap_duration"] = pd.to_numeric(df["lap_duration"], errors="coerce")
+    raw_df = _attach_stints(raw_df, stints)
+    for scol in ("lap_duration", "duration_sector_1", "duration_sector_2", "duration_sector_3", "st_speed", "i1_speed", "i2_speed"):
+        if scol in raw_df.columns:
+            raw_df[scol] = pd.to_numeric(raw_df[scol], errors="coerce")
+        else:
+            raw_df[scol] = np.nan
+
+    # Session elapsed minutes for track-evolution adjustment
+    sess_t0 = pd.to_datetime(sess.get("date_start"), utc=True, errors="coerce")
+    if "date_start" in raw_df.columns and pd.notna(sess_t0):
+        lap_dt = pd.to_datetime(raw_df["date_start"], utc=True, errors="coerce")
+        raw_df["t_min"] = (lap_dt - sess_t0).dt.total_seconds() / 60.0
+    else:
+        raw_df["t_min"] = np.nan
+
+    # Non-pit-out laps for aborted-lap sector bests (S1/S2 can be valid even when driver pits on S3!)
+    non_out = raw_df.copy()
+    if "is_pit_out_lap" in non_out.columns:
+        non_out = non_out[non_out["is_pit_out_lap"] != True]  # noqa: E712
+
+    df = non_out[non_out["lap_duration"].notna()].copy()
     df = df[(df["lap_duration"] > 50.0) & (df["lap_duration"] < 180.0)]
-    if "is_pit_out_lap" in df.columns:
-        df = df[df["is_pit_out_lap"] != True]  # noqa: E712
     if df.empty:
         return []
 
@@ -144,6 +160,53 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
     df = df[df["lap_duration"] <= sess_best * 1.10].copy()
     if df.empty:
         return []
+
+    # Clean sector bounds (based on valid timed laps so cut-track / partial glitches never corrupt min(S))
+    s1_valid = df["duration_sector_1"].dropna()
+    s2_valid = df["duration_sector_2"].dropna()
+    s3_valid = df["duration_sector_3"].dropna()
+    s1_min_s = float(s1_valid[s1_valid > 10.0].min()) if (s1_valid > 10.0).any() else np.nan
+    s2_min_s = float(s2_valid[s2_valid > 10.0].min()) if (s2_valid > 10.0).any() else np.nan
+    s3_min_s = float(s3_valid[s3_valid > 10.0].min()) if (s3_valid > 10.0).any() else np.nan
+
+    # Valid S1 & S2 from all non-pit-out laps (catches aborted flying laps!), S3 from completed clean laps only
+    def _best_sectors_for(sub_all: pd.DataFrame, sub_clean: pd.DataFrame) -> float:
+        if np.isnan(s1_min_s) or np.isnan(s2_min_s) or np.isnan(s3_min_s):
+            return np.nan
+        s1s = sub_all["duration_sector_1"]
+        s1s = s1s[(s1s >= s1_min_s * 0.96) & (s1s <= s1_min_s * 1.15)]
+        s2s = sub_all["duration_sector_2"]
+        s2s = s2s[(s2s >= s2_min_s * 0.96) & (s2s <= s2_min_s * 1.15)]
+        s3s = sub_clean["duration_sector_3"]
+        s3s = s3s[(s3s >= s3_min_s * 0.96) & (s3s <= s3_min_s * 1.15)]
+        if s1s.empty or s2s.empty or s3s.empty:
+            return np.nan
+        return float(s1s.min() + s2s.min() + s3s.min())
+
+    # Track-evolution slope: robust OLS on fast dry laps (<= 104.5% of sess_best) vs elapsed session minutes
+    # Rubbering-in improves lap times over session -> slope <= 0; clip to [-0.045, 0.0] %/min
+    fast_ev = df[(df["lap_duration"] <= sess_best * 1.045) & df["t_min"].notna()].copy()
+    t_ref = float(fast_ev["t_min"].quantile(0.90)) if len(fast_ev) >= 10 else 50.0
+    t_span = max(float(df["t_min"].max() - df["t_min"].min()), 1.0) if df["t_min"].notna().sum() >= 5 else 60.0
+    t_min_0 = float(df["t_min"].min()) if df["t_min"].notna().any() else 0.0
+    evol_slope = 0.0
+    if len(fast_ev) >= 18 and float(fast_ev["t_min"].std()) >= 5.0:
+        # Remove per-driver mean so driver quality doesn't confound timing!
+        fast_ev["_gap_pct"] = (fast_ev["lap_duration"] - sess_best) / sess_best * 100.0
+        fast_ev["_t_c"] = fast_ev["t_min"] - fast_ev.groupby("driver_number")["t_min"].transform("mean")
+        fast_ev["_g_c"] = fast_ev["_gap_pct"] - fast_ev.groupby("driver_number")["_gap_pct"].transform("mean")
+        denom = float((fast_ev["_t_c"] ** 2).sum())
+        if denom > 50.0:
+            raw_slope = float((fast_ev["_t_c"] * fast_ev["_g_c"]).sum() / denom)
+            evol_slope = float(np.clip(raw_slope, -0.045, 0.0))
+
+    # Evolution-adjusted gap_pct (projected forward to end-of-session t_ref)
+    df["gap_pct_raw"] = (df["lap_duration"] - sess_best) / sess_best * 100.0
+    df["gap_pct_evol"] = np.where(
+        df["t_min"].notna(),
+        df["gap_pct_raw"] + evol_slope * np.clip(t_ref - df["t_min"], -15.0, 50.0),
+        df["gap_pct_raw"],
+    )
 
     # Estimate empirical session compound deltas (MEDIUM/HARD vs SOFT) when enough drivers ran both
     dry_df = df[df["compound"].isin(["SOFT", "MEDIUM", "HARD"])].copy()
@@ -156,23 +219,49 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
                     both = drv_comp_best[["SOFT", c_name]].dropna()
                     if len(both) >= 5:
                         emp_pct = float(((both[c_name] - both["SOFT"]) / sess_best * 100.0).median())
-                        # Shrink empirical delta toward physical prior to avoid fuel-load confounding
                         comp_delta[c_name] = float(np.clip(0.5 * emp_pct + 0.5 * DEFAULT_COMPOUND_DELTA_PCT[c_name], 0.15, 2.2))
 
-    # Tyre-corrected single-lap gap (normalized to SOFT equivalent, dry laps only)
-    df["gap_pct_raw"] = (df["lap_duration"] - sess_best) / sess_best * 100.0
     df["comp_offset_pct"] = df["compound"].map(comp_delta)
     df["gap_pct_tyre_corr"] = df["gap_pct_raw"] - df["comp_offset_pct"]
     soft_df = df[df["compound"] == "SOFT"]
+    soft_all = non_out[non_out["compound"] == "SOFT"]
+    fresh_soft_df = soft_df[soft_df["tyre_age"].fillna(99.0) <= 2.0]
     soft_best = float(soft_df["lap_duration"].min()) if len(soft_df) >= 5 else np.nan
+    fresh_soft_best = float(fresh_soft_df["lap_duration"].min()) if len(fresh_soft_df) >= 5 else np.nan
+    evol_best = float(df["gap_pct_evol"].min()) if len(df) >= 5 else np.nan
+    soft_evol_best = float(soft_df["gap_pct_evol"].min()) if len(soft_df) >= 5 else np.nan
     tyre_corr_best = float(df["gap_pct_tyre_corr"].min()) if df["gap_pct_tyre_corr"].notna().sum() >= 5 else np.nan
+
+    # Pre-compute theoretical bests across drivers so we have session min theoretical lap
+    theo_by_drv: dict[Any, float] = {}
+    soft_theo_by_drv: dict[Any, float] = {}
+    for dnum, grp in df.groupby("driver_number"):
+        d_all = non_out[non_out["driver_number"] == dnum]
+        t_all = _best_sectors_for(d_all, grp)
+        if not np.isnan(t_all):
+            theo_by_drv[dnum] = t_all
+        dsoft_c = soft_df[soft_df["driver_number"] == dnum]
+        dsoft_a = soft_all[soft_all["driver_number"] == dnum]
+        if not dsoft_c.empty:
+            t_s = _best_sectors_for(dsoft_a, dsoft_c)
+            if not np.isnan(t_s):
+                soft_theo_by_drv[dnum] = t_s
+    theo_best = min(theo_by_drv.values()) if len(theo_by_drv) >= 5 else np.nan
+    soft_theo_best = min(soft_theo_by_drv.values()) if len(soft_theo_by_drv) >= 5 else np.nan
+
+    # Speed trap baselines (fast flying laps <= 105% of sess_best so cooldown laps don't dilute)
+    fast_spd = df[df["lap_duration"] <= sess_best * 1.05]
+    drv_st_max = fast_spd.groupby("driver_number")["st_speed"].quantile(0.90) if fast_spd["st_speed"].notna().any() else pd.Series(dtype=float)
+    sess_st_med = float(drv_st_max.median()) if len(drv_st_max.dropna()) >= 5 else np.nan
+    fast_spd_mean = fast_spd[["i1_speed", "i2_speed", "st_speed"]].mean(axis=1)
+    drv_spd_mean = fast_spd_mean.groupby(fast_spd["driver_number"]).quantile(0.90) if fast_spd_mean.notna().any() else pd.Series(dtype=float)
+    sess_spd_med = float(drv_spd_mean.median()) if len(drv_spd_mean.dropna()) >= 5 else np.nan
 
     # Classic window long-run laps: 102.0% to 108.5% of single-lap best (high-fuel race sims)
     lr_df = df[(df["lap_duration"] >= sess_best * 1.02) & (df["lap_duration"] <= sess_best * 1.085)]
     lr_best = float(lr_df["lap_duration"].quantile(0.10)) if len(lr_df) >= 10 else np.nan
 
     # Stint-based fuel- & tyre-corrected long-run pace:
-    # Genuine race-sim stints: >= 5 total stint laps, excluding in-lap, within 101.5%-109.0% of sess_best
     stint_lr = df[
         (df["stint_len"] >= 5.0)
         & (~df["is_stint_in_lap"])
@@ -181,7 +270,6 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
         & (df["compound"].isin(["SOFT", "MEDIUM", "HARD"]))
     ].copy()
     if not stint_lr.empty:
-        # Fuel burn (~0.045%/lap remaining in stint) & tyre deg (~0.030%/lap of tyre age) + compound offset
         rem_laps = np.clip(stint_lr["stint_len"] - 1.0 - stint_lr["lap_in_stint"], 0.0, 20.0)
         tyre_age_c = np.clip(stint_lr["tyre_age"].fillna(0.0), 0.0, 25.0)
         stint_lr["stint_corr_pct"] = (
@@ -190,7 +278,6 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
             - 0.045 * rem_laps
             - 0.030 * tyre_age_c
         )
-        # Keep only stints with >= 4 clean timed laps
         valid_stints = stint_lr.groupby(["driver_number", "stint_number"]).size()
         valid_keys = set(valid_stints[valid_stints >= 4].index)
         stint_lr = stint_lr[
@@ -209,18 +296,37 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         best_lap = float(grp["lap_duration"].min())
         gap_pct = (best_lap - sess_best) / sess_best * 100.0
-        # Top-3 lap average (less noisy than single tow lap)
         top3 = float(grp["lap_duration"].nsmallest(min(3, len(grp))).mean())
         top3_gap_pct = (top3 - sess_best) / sess_best * 100.0
 
-        # Soft-only best lap gap (critical for Qualifying Pole!)
         dsoft = soft_df[soft_df["driver_number"] == dnum]
         if len(dsoft) >= 1 and not np.isnan(soft_best):
             soft_gap_pct = (float(dsoft["lap_duration"].min()) - soft_best) / soft_best * 100.0
+            soft_top2 = float(dsoft["lap_duration"].nsmallest(min(2, len(dsoft))).mean())
+            soft_top2_gap_pct = (soft_top2 - soft_best) / soft_best * 100.0
+            soft_evol_gap_pct = float(dsoft["gap_pct_evol"].min()) - soft_evol_best if not np.isnan(soft_evol_best) else np.nan
         else:
             soft_gap_pct = np.nan
+            soft_top2_gap_pct = np.nan
+            soft_evol_gap_pct = np.nan
 
-        # Tyre-corrected best lap gap
+        dfresh = fresh_soft_df[fresh_soft_df["driver_number"] == dnum]
+        if len(dfresh) >= 1 and not np.isnan(fresh_soft_best):
+            fresh_soft_gap_pct = (float(dfresh["lap_duration"].min()) - fresh_soft_best) / fresh_soft_best * 100.0
+        else:
+            fresh_soft_gap_pct = np.nan
+
+        evol_gap_pct = float(grp["gap_pct_evol"].min()) - evol_best if not np.isnan(evol_best) else np.nan
+
+        if dnum in theo_by_drv and not np.isnan(theo_best):
+            theo_gap_pct = (theo_by_drv[dnum] - theo_best) / theo_best * 100.0
+        else:
+            theo_gap_pct = np.nan
+        if dnum in soft_theo_by_drv and not np.isnan(soft_theo_best):
+            soft_theo_gap_pct = (soft_theo_by_drv[dnum] - soft_theo_best) / soft_theo_best * 100.0
+        else:
+            soft_theo_gap_pct = np.nan
+
         dtc = grp["gap_pct_tyre_corr"].dropna()
         if len(dtc) >= 1 and not np.isnan(tyre_corr_best):
             tc_gap_pct = float(dtc.min()) - tyre_corr_best
@@ -242,6 +348,14 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
 
         best_idx = grp["lap_duration"].idxmin()
         best_comp = str(grp.loc[best_idx, "compound"] or "")
+        best_t = grp.loc[best_idx, "t_min"]
+        best_t_frac = float(np.clip((best_t - t_min_0) / t_span, 0.0, 1.0)) if pd.notna(best_t) else np.nan
+
+        st_val = float(drv_st_max.get(dnum, np.nan)) if dnum in drv_st_max.index else np.nan
+        st_rel = (st_val - sess_st_med) if (not np.isnan(st_val) and not np.isnan(sess_st_med)) else np.nan
+        spd_val = float(drv_spd_mean.get(dnum, np.nan)) if dnum in drv_spd_mean.index else np.nan
+        spd_rel = (spd_val - sess_spd_med) if (not np.isnan(spd_val) and not np.isnan(sess_spd_med)) else np.nan
+
         rows.append({
             "season": int(sess["year"]),
             "meeting_key": int(sess["meeting_key"]),
@@ -257,6 +371,17 @@ def _summarize_practice_session(sess: dict[str, Any]) -> list[dict[str, Any]]:
             "fp_best_gap_pct": round(min(gap_pct, 8.0), 4),
             "fp_top3_gap_pct": round(min(top3_gap_pct, 8.0), 4),
             "fp_soft_gap_pct": round(min(max(soft_gap_pct, -0.5), 8.0), 4) if not np.isnan(soft_gap_pct) else np.nan,
+            "fp_soft_top2_gap_pct": round(min(max(soft_top2_gap_pct, -0.5), 8.0), 4) if not np.isnan(soft_top2_gap_pct) else np.nan,
+            "fp_fresh_soft_gap_pct": round(min(max(fresh_soft_gap_pct, -0.5), 8.0), 4) if not np.isnan(fresh_soft_gap_pct) else np.nan,
+            "fp_theo_gap_pct": round(min(max(theo_gap_pct, -0.5), 8.0), 4) if not np.isnan(theo_gap_pct) else np.nan,
+            "fp_soft_theo_gap_pct": round(min(max(soft_theo_gap_pct, -0.5), 8.0), 4) if not np.isnan(soft_theo_gap_pct) else np.nan,
+            "fp_evol_gap_pct": round(min(max(evol_gap_pct, -0.5), 8.0), 4) if not np.isnan(evol_gap_pct) else np.nan,
+            "fp_soft_evol_gap_pct": round(min(max(soft_evol_gap_pct, -0.5), 8.0), 4) if not np.isnan(soft_evol_gap_pct) else np.nan,
+            "fp_evol_slope": round(evol_slope, 5),
+            "fp_best_lap_t_frac": round(best_t_frac, 4) if not np.isnan(best_t_frac) else np.nan,
+            "fp_st_speed_max": round(st_val, 2) if not np.isnan(st_val) else np.nan,
+            "fp_st_speed_rel": round(st_rel, 2) if not np.isnan(st_rel) else np.nan,
+            "fp_speed_mean_rel": round(spd_rel, 2) if not np.isnan(spd_rel) else np.nan,
             "fp_tyre_corr_gap_pct": round(min(max(tc_gap_pct, -0.5), 8.0), 4) if not np.isnan(tc_gap_pct) else np.nan,
             "fp_longrun_gap_pct": round(min(max(lr_gap_pct, -1.5), 6.0), 4) if not np.isnan(lr_gap_pct) else np.nan,
             "fp_longrun_laps": int(len(dlr)),
@@ -314,7 +439,7 @@ def ingest_openf1(
 
     fp_sessions = [
         s for s in all_sessions
-        if s.get("session_name") in ("Practice 1", "Practice 2", "Practice 3")
+        if s.get("session_name") in ("Practice 1", "Practice 2", "Practice 3", "Sprint Qualifying")
     ]
     wx_sessions = [
         s for s in all_sessions

@@ -189,10 +189,69 @@ class ConditionalLogitRaceModel:
 
         return self
 
-    def predict_utility(self, df: pd.DataFrame) -> np.ndarray:
+    def predict_raw_utility(self, df: pd.DataFrame) -> np.ndarray:
         assert self.coef_ is not None, "Model must be fitted first"
         X = self._prep_X(df, fit=False)
-        return (X @ self.coef_) * self.temp_
+        return X @ self.coef_
+
+    def calibrate_temperature_oof(
+        self,
+        df: pd.DataFrame,
+        rank_col: str = "quali_pos",
+        target_col: str = "y_pole",
+        n_cal_seasons: int = 4,
+    ) -> float:
+        """Calibrate softmax temperature strictly out-of-fold across the most recent training seasons.
+
+        Eliminates in-sample over-sharpening (favorite overconfidence) without ever touching
+        held-out test seasons or market prices!
+        """
+        seasons = sorted(int(s) for s in df["season"].unique())
+        cal_seasons = seasons[-n_cal_seasons:] if len(seasons) > n_cal_seasons else seasons[1:]
+        oof_u: list[np.ndarray] = []
+        oof_y: list[np.ndarray] = []
+        oof_g: list[np.ndarray] = []
+
+        for cs in cal_seasons:
+            ctr = df[df["season"] < cs]
+            cte = df[df["season"] == cs]
+            if len(ctr) < 300 or cte.empty:
+                continue
+            cm = ConditionalLogitRaceModel(
+                feature_cols=self.feature_cols,
+                l2_reg=self.l2_reg,
+                pl_top_k=self.pl_top_k,
+                pl_weights=self.pl_weights,
+                recency_half_life_years=self.recency_half_life_years,
+            ).fit(ctr, rank_col=rank_col, target_col=target_col)
+            oof_u.append(cm.predict_raw_utility(cte))
+            oof_y.append(cte[target_col].to_numpy(dtype=int))
+            oof_g.append((cte["season"].astype(str) + "_" + cte["round"].astype(str)).to_numpy())
+
+        if not oof_u:
+            return self.temp_
+
+        u_all = np.concatenate(oof_u)
+        y_all = np.concatenate(oof_y)
+        g_all = np.concatenate(oof_g)
+        uniq, inv = np.unique(g_all, return_inverse=True)
+
+        def oof_nll(log_tau: np.ndarray) -> float:
+            tau = float(np.exp(np.clip(log_tau[0], -2.0, 2.0)))
+            p = np.zeros_like(u_all, dtype=np.float64)
+            for gi in range(len(uniq)):
+                mk = inv == gi
+                su = u_all[mk] * tau
+                p[mk] = np.exp(su - logsumexp(su))
+            p_c = np.clip(p, 1e-4, 1.0 - 1e-4)
+            return float(-(y_all * np.log(p_c) + (1.0 - y_all) * np.log(1.0 - p_c)).mean())
+
+        res_t = minimize(oof_nll, x0=np.array([0.0]), method="Nelder-Mead")
+        self.temp_ = float(np.exp(np.clip(res_t.x[0], -2.0, 2.0)))
+        return self.temp_
+
+    def predict_utility(self, df: pd.DataFrame) -> np.ndarray:
+        return self.predict_raw_utility(df) * self.temp_
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
         u = self.predict_utility(df)
