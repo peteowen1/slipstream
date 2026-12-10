@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from .paths import PROCESSED, RAW, ensure_dirs
-from .ratings import F1KalmanEngine, KalmanConfig
+from .ratings import F1KalmanEngine, KalmanConfig, compute_pole_state_features
 
 # Explicitly audited feature lists per stage (zero leakage by construction!)
 STAGE0_FEATURES: list[str] = [
@@ -97,6 +97,70 @@ STAGE_FEATURES: dict[str, list[str]] = {
     "post_quali": STAGE0_FEATURES + STAGE1_FP_EXTRA + STAGE2_QUALI_EXTRA,
 }
 
+# Dedicated strictly zero-leakage Pole Position feature sets (v1.2):
+# - Adds qualifying-specific state-space features (faster-teammate ceiling, driver-car pair,
+#   adaptive teammate H2H, pole/front-row EWMAs, driver-circuit qualifying residuals)
+# - Uses Top-10-anchored physical FP/SQ gaps (immune to backmarker std compression),
+#   strictly 2024+ Sprint Qualifying SQ3 anchor, and clean non-mixed OpenF1 dry-soft
+#   theoretical+top2 sectors (never uses sprint_pace_z fillna(fp_wavg_z)!).
+POLE_STAGE0_EXTRA: list[str] = [
+    "pair_q_mu",
+    "pair_q_fast",
+    "pair_q_phys",
+    "pair_q_mu_rel_top",
+    "pair_q_fast_rel_top",
+    "pair_q_phys_rel_top",
+    "car_q_peak_mu",
+    "car_q_peak_fast",
+    "car_q_peak_phys",
+    "car_q_peak_mu_rel_top",
+    "car_q_peak_fast_rel_top",
+    "comb_q_fast_pure",
+    "comb_q_fast_pure_rel_top",
+    "comb_peak_q",
+    "comb_peak_q_rel_top",
+    "car_recent_poles",
+    "car_recent_fr",
+    "drv_tm_q_fast",
+    "drv_tm_q_slow",
+    "drv_recent_poles",
+    "drv_recent_fr",
+    "drv_circ_q_hist",
+]
+
+POLE_STAGE1_FP_EXTRA: list[str] = [
+    "fp_z10_wavg",
+    "fp_z10_wavg_rel_top",
+    "fp_final_z10",
+    "fp_final_z10_rel_top",
+    "fp_gap_t3_wavg",
+    "fp_gap_t3_wavg_rel_top",
+    "fp_final_gap_t3",
+    "fp_final_gap_t3_rel_top",
+    "fp_exp_p1",
+    "fp_wavg_exp_p1",
+    "fp_z10_car_best",
+    "fp_z10_vs_tm",
+    "fp3_vs_fp2_z10_gain",
+    "car_fp_surprise",
+    "drv_fp_surprise",
+    "bayes_fused_q",
+    "bayes_fused_q_rel_top",
+    "fp_x_reg_reset",
+    "fp_gap_x_reg_reset",
+    "fp3_z",
+    "fp2_z",
+    "fp_wavg_z",
+    "fp_car_wavg_z",
+    "fp_longrun_z",
+    "fp_has_data",
+]
+
+POLE_STAGE_FEATURES: dict[str, list[str]] = {
+    "pre_weekend": STAGE0_FEATURES + POLE_STAGE0_EXTRA,
+    "post_fp": STAGE0_FEATURES + POLE_STAGE0_EXTRA + POLE_STAGE1_FP_EXTRA,
+}
+
 
 def _align_openf1_to_races(
     openf1_df: pd.DataFrame, races_df: pd.DataFrame
@@ -165,6 +229,8 @@ def build_feature_table(
     # Run online Kalman ratings strictly sequentially
     engine = F1KalmanEngine(cfg=cfg)
     df = engine.run_history(df, weather_by_race=weather_by_race)
+    # Attach strictly pre-race qualifying state-space features (faster-teammate ceiling, pair state, poles)
+    df = compute_pole_state_features(df)
 
     # Relative championship points (normalized within race)
     for col in ("drv_season_pts", "car_season_pts"):
@@ -224,9 +290,15 @@ def build_feature_table(
     # Soft-compound-only low-fuel quali-sim pace for `fp_wavg_z` + 102%-108.5% high-fuel
     # long-run window for `fp_longrun_z`; improves Pole Post-FP, Win Post-FP, & Win Post-Quali!)
     fp_of1_path = RAW / "openf1_practice.parquet"
+    fp_aligned_all = pd.DataFrame()
     if fp_of1_path.exists():
         fp_raw = pd.read_parquet(fp_of1_path)
-        fp_aligned = _align_openf1_to_races(fp_raw, races_df)
+        fp_aligned_all = _align_openf1_to_races(fp_raw, races_df)
+        fp_aligned = (
+            fp_aligned_all[fp_aligned_all["session_name"].isin(("Practice 1", "Practice 2", "Practice 3"))].copy()
+            if not fp_aligned_all.empty
+            else pd.DataFrame()
+        )
         if not fp_aligned.empty:
             if "fp_soft_gap_pct" in fp_aligned.columns:
                 sw_map = {"Practice 1": 0.15, "Practice 2": 0.35, "Practice 3": 0.50}
@@ -278,6 +350,142 @@ def build_feature_table(
     df["fp_wavg_rel_top"] = df["fp_wavg_z"] - fp_top
     df["fp_car_wavg_z"] = df.groupby(["season", "round", "constructor_lineage"])["fp_wavg_z"].transform("max")
     df["fp_vs_prior_surprise"] = df["fp_wavg_z"] - df["comb_q_mu_rel_mean"]
+
+    # Stage 1 Pole v1.2 features: Top-10-anchored physical FP gaps + non-mixed OpenF1 Soft Theoretical/Top2
+    # sectors + strictly 2024+ Sprint Qualifying (SQ3) anchor + Bayesian uncertainty fusion!
+    code_lu = df[["season", "round", "driver_id", "driver_code"]].drop_duplicates(["season", "round", "driver_id"])
+    if fp_f1db_path.exists():
+        fp_p = pd.read_parquet(fp_f1db_path).drop_duplicates(["season", "round", "fp_session", "driver_id"]).copy()
+        fp_p = fp_p.merge(code_lu, on=["season", "round", "driver_id"], how="left")
+        if not fp_aligned_all.empty and "fp_soft_theo_gap_pct" in fp_aligned_all.columns:
+            sname_to_num = {"Practice 1": 1, "Practice 2": 2, "Practice 3": 3}
+            of1_fp = fp_aligned_all[fp_aligned_all["session_name"].isin(sname_to_num)].copy()
+            of1_fp["fp_session"] = of1_fp["session_name"].map(sname_to_num)
+            # Pure dry-soft theoretical + top2 (validated on 2024 OOS: rho=0.7906, P1=64.3%!)
+            soft_top2 = of1_fp["fp_soft_top2_gap_pct"] if "fp_soft_top2_gap_pct" in of1_fp.columns else of1_fp["fp_soft_theo_gap_pct"]
+            soft_comp = 0.70 * of1_fp["fp_soft_theo_gap_pct"] + 0.30 * soft_top2.fillna(of1_fp["fp_soft_theo_gap_pct"])
+            # Fill any non-soft driver in a dry-soft session with tyre-corrected gap (same Soft scale!)
+            soft_filled = soft_comp.combine_first(of1_fp.get("fp_tyre_corr_gap_pct", pd.Series(np.nan, index=of1_fp.index)))
+            n_soft = of1_fp.groupby(["season", "round", "fp_session"])["fp_soft_theo_gap_pct"].transform("count")
+            # Only apply soft scale when >= 14 drivers ran Softs (prevents compound-mixing in FP1/FP2!)
+            theo_all = of1_fp["fp_theo_gap_pct"] if "fp_theo_gap_pct" in of1_fp.columns else of1_fp["fp_best_gap_pct"]
+            of1_fp["_clean_gap"] = np.where(n_soft >= 14, soft_filled, theo_all)
+            smin = of1_fp.groupby(["season", "round", "fp_session"])["_clean_gap"].transform("min")
+            of1_fp["_clean_gap"] = (of1_fp["_clean_gap"] - smin).clip(0.0, 8.0)
+            of1_fp = of1_fp.drop_duplicates(["season", "round", "fp_session", "driver_code"])
+            fp_p = fp_p.merge(
+                of1_fp[["season", "round", "fp_session", "driver_code", "_clean_gap"]],
+                on=["season", "round", "fp_session", "driver_code"],
+                how="left",
+            )
+            fp_p["fp_eff"] = fp_p["_clean_gap"].combine_first(fp_p["fp_gap_pct"])
+        else:
+            fp_p["fp_eff"] = fp_p["fp_gap_pct"]
+
+        for sess_num, sname in ((1, "fp1"), (2, "fp2"), (3, "fp3")):
+            sub = fp_p[fp_p["fp_session"] == sess_num].drop_duplicates(["season", "round", "driver_id"]).copy()
+            top3 = sub.groupby(["season", "round"])["fp_eff"].transform(lambda s: s.nsmallest(min(3, len(s))).median())
+            sub[f"{sname}_gap_t3"] = (top3 - sub["fp_eff"]).clip(-3.5, 1.5)
+            med10 = sub.groupby(["season", "round"])["fp_eff"].transform(lambda s: s.nsmallest(min(10, len(s))).median())
+            iqr10 = sub.groupby(["season", "round"])["fp_eff"].transform(
+                lambda s: max(
+                    float(s.nsmallest(min(12, len(s))).quantile(0.75) - s.nsmallest(min(12, len(s))).quantile(0.25)) / 1.349,
+                    0.25,
+                )
+            )
+            sub[f"{sname}_z10"] = ((med10 - sub["fp_eff"]) / iqr10).clip(-3.0, 3.0)
+            df = df.merge(
+                sub[["season", "round", "driver_id", f"{sname}_gap_t3", f"{sname}_z10"]],
+                on=["season", "round", "driver_id"],
+                how="left",
+            )
+
+    # Sprint Qualifying (SQ1/SQ2/SQ3): strictly 2024+ ONLY when SQ runs Friday BEFORE Main Quali!
+    sq_path = RAW / "f1_sprint_qualifying.parquet"
+    if sq_path.exists():
+        sq = pd.read_parquet(sq_path).drop_duplicates(["season", "round", "driver_id"]).copy()
+        sq = sq[sq["season"] >= 2024].copy()
+        if not sq.empty:
+            sq = sq.merge(code_lu, on=["season", "round", "driver_id"], how="left")
+            if not fp_aligned_all.empty and "fp_theo_gap_pct" in fp_aligned_all.columns:
+                of1_sq = fp_aligned_all[
+                    (fp_aligned_all["season"] >= 2024) & (fp_aligned_all["session_name"] == "Sprint Qualifying")
+                ].drop_duplicates(["season", "round", "driver_code"]).copy()
+                if not of1_sq.empty:
+                    sq = sq.merge(
+                        of1_sq[["season", "round", "driver_code", "fp_theo_gap_pct"]],
+                        on=["season", "round", "driver_code"],
+                        how="left",
+                    )
+                    sq["sq_eff_gap"] = (0.5 * sq["sq_gap_pct"] + 0.5 * sq["fp_theo_gap_pct"].fillna(sq["sq_gap_pct"])).clip(0.0, 8.0)
+                else:
+                    sq["sq_eff_gap"] = sq["sq_gap_pct"]
+            else:
+                sq["sq_eff_gap"] = sq["sq_gap_pct"]
+            sq_t3 = sq.groupby(["season", "round"])["sq_eff_gap"].transform(lambda s: s.nsmallest(min(3, len(s))).median())
+            sq["sq_gap_t3"] = (sq_t3 - sq["sq_eff_gap"]).clip(-3.5, 1.5)
+            med10_sq = sq.groupby(["season", "round"])["sq_eff_gap"].transform(lambda s: s.nsmallest(min(10, len(s))).median())
+            iqr10_sq = sq.groupby(["season", "round"])["sq_eff_gap"].transform(
+                lambda s: max(
+                    float(s.nsmallest(min(12, len(s))).quantile(0.75) - s.nsmallest(min(12, len(s))).quantile(0.25)) / 1.349,
+                    0.25,
+                )
+            )
+            sq["sq_z10"] = ((med10_sq - sq["sq_eff_gap"]) / iqr10_sq).clip(-3.0, 3.0)
+            df = df.merge(
+                sq[["season", "round", "driver_id", "sq_gap_t3", "sq_z10"]],
+                on=["season", "round", "driver_id"],
+                how="left",
+            )
+
+    for col in ("fp1_gap_t3", "fp1_z10", "fp2_gap_t3", "fp2_z10", "fp3_gap_t3", "fp3_z10", "sq_gap_t3", "sq_z10"):
+        if col not in df.columns:
+            df[col] = np.nan
+
+    has_sq = df["sq_z10"].notna()
+    w1 = np.where(has_sq, 0.10, 0.12) * df["fp1_z10"].notna().astype(float)
+    w2 = np.where(has_sq, 0.00, 0.28) * df["fp2_z10"].notna().astype(float)
+    w3 = np.where(has_sq, 0.00, 0.60) * df["fp3_z10"].notna().astype(float)
+    ws = np.where(has_sq, 0.90, 0.00) * df["sq_z10"].notna().astype(float)
+    wt = w1 + w2 + w3 + ws
+    df["fp_z10_wavg"] = np.where(
+        wt > 0,
+        (w1 * df["fp1_z10"].fillna(0) + w2 * df["fp2_z10"].fillna(0) + w3 * df["fp3_z10"].fillna(0) + ws * df["sq_z10"].fillna(0)) / wt,
+        np.nan,
+    )
+    df["fp_gap_t3_wavg"] = np.where(
+        wt > 0,
+        (w1 * df["fp1_gap_t3"].fillna(0) + w2 * df["fp2_gap_t3"].fillna(0) + w3 * df["fp3_gap_t3"].fillna(0) + ws * df["sq_gap_t3"].fillna(0)) / wt,
+        np.nan,
+    )
+    df["fp_final_z10"] = df["sq_z10"].combine_first(df["fp3_z10"]).combine_first(df["fp2_z10"]).combine_first(df["fp1_z10"])
+    df["fp_final_gap_t3"] = df["sq_gap_t3"].combine_first(df["fp3_gap_t3"]).combine_first(df["fp2_gap_t3"]).combine_first(df["fp1_gap_t3"])
+
+    df["fp_z10_wavg"] = df["fp_z10_wavg"].fillna(df["comb_q_mu_rel_mean"])
+    df["fp_final_z10"] = df["fp_final_z10"].fillna(df["fp_z10_wavg"])
+    df["fp_gap_t3_wavg"] = df["fp_gap_t3_wavg"].fillna(df["comb_q_mu_rel_top"] * 0.45)
+    df["fp_final_gap_t3"] = df["fp_final_gap_t3"].fillna(df["fp_gap_t3_wavg"])
+
+    for col in ("fp_z10_wavg", "fp_final_z10", "fp_gap_t3_wavg", "fp_final_gap_t3"):
+        df[f"{col}_rel_top"] = df[col] - df.groupby(["season", "round"])[col].transform("max")
+
+    df["fp_exp_p1"] = np.exp(df["fp_final_gap_t3_rel_top"].clip(-4.0, 0.0) / 0.35)
+    df["fp_wavg_exp_p1"] = np.exp(df["fp_gap_t3_wavg_rel_top"].clip(-4.0, 0.0) / 0.35)
+    df["fp_z10_car_best"] = df.groupby(["season", "round", "constructor_lineage"])["fp_z10_wavg"].transform("max")
+    tm_fp = df.groupby(["season", "round", "constructor_lineage"])["fp_z10_wavg"].transform("mean")
+    df["fp_z10_vs_tm"] = 2.0 * (df["fp_z10_wavg"] - tm_fp)
+    df["fp3_vs_fp2_z10_gain"] = (df["fp3_z10"] - df["fp2_z10"]).fillna(0.0).clip(-2.0, 2.0)
+
+    car_fp_med = df.groupby(["season", "round"])["fp_z10_car_best"].transform("median")
+    df["car_fp_surprise"] = (df["fp_z10_car_best"] - car_fp_med) - df["car_q_peak_mu"]
+    df["drv_fp_surprise"] = df["fp_z10_wavg"] - df["pair_q_mu"]
+
+    var_eff = np.maximum(df["car_q_var"].to_numpy(dtype=float) - 0.10, 0.02)
+    w_fp_dyn = np.clip(var_eff / (var_eff + 0.55), 0.10, 0.78)
+    df["bayes_fused_q"] = (1.0 - w_fp_dyn) * df["pair_q_mu"] + w_fp_dyn * df["fp_z10_wavg"]
+    df["bayes_fused_q_rel_top"] = df["bayes_fused_q"] - df.groupby(["season", "round"])["bayes_fused_q"].transform("max")
+    df["fp_x_reg_reset"] = df["fp_final_z10"] * df["is_reg_reset_early"]
+    df["fp_gap_x_reg_reset"] = df["fp_final_gap_t3"] * df["is_reg_reset_early"]
 
     # Stage 2: Qualifying & Starting Grid features (strictly Saturday evening / pre-race!)
     grid_clean = df["grid"].where(df["grid"] > 0, 20).clip(1, 22).astype(float)

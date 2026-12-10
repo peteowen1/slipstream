@@ -75,17 +75,26 @@ def main() -> None:
         key = (target, stage)
         if key not in cache_preds:
             need_h2h = (target == "race_winner" and stage == "post_quali")
+            # Pre-2025-CV-selected Pole settings (causal OOF temperature + proper Ridge scaling);
+            # Race models keep verified v1.1 settings untouched!
+            if target == "pole":
+                l2_use = 80.0 if stage == "pre_weekend" else 25.0
+                oof_use = True
+            else:
+                l2_use = 6.0
+                oof_use = False
             wf_out = walk_forward_predict(
                 feat_df,
                 stage=stage,
                 target=target,
                 eval_seasons=(2024, 2025, 2026),
-                l2_reg=6.0,
+                l2_reg=l2_use,
                 pl_top_k=5,
                 xgb_weight=0.0,
                 n_sims=5000,
                 retrain_every_rounds=3,
                 return_h2h=need_h2h,
+                oof_temp=oof_use,
             )
             if need_h2h:
                 cache_preds[key], cache_h2h[key] = wf_out

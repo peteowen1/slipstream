@@ -37,6 +37,7 @@ def ingest_f1db(
     out_quali = RAW / "f1_qualifying.parquet"
     out_fp = RAW / "f1_practice_f1db.parquet"
     out_sprints = RAW / "f1_sprints.parquet"
+    out_sq = RAW / "f1_sprint_qualifying.parquet"
     out_grid = RAW / "f1_starting_grid.parquet"
 
     if (
@@ -45,6 +46,7 @@ def ingest_f1db(
         and out_results.exists()
         and out_quali.exists()
         and out_fp.exists()
+        and out_sq.exists()
     ):
         res_df = pd.read_parquet(out_results)
         if res_df["season"].max() >= end_year and res_df["season"].min() <= start_year:
@@ -54,6 +56,7 @@ def ingest_f1db(
                 "qualifying": pd.read_parquet(out_quali),
                 "practice": pd.read_parquet(out_fp),
                 "sprints": pd.read_parquet(out_sprints) if out_sprints.exists() else pd.DataFrame(),
+                "sprint_qualifying": pd.read_parquet(out_sq),
                 "starting_grid": pd.read_parquet(out_grid) if out_grid.exists() else pd.DataFrame(),
             }
 
@@ -67,6 +70,7 @@ def ingest_f1db(
         quali_raw = pd.read_csv(z.open("f1db-races-qualifying-results.csv"), low_memory=False)
         grid_raw = pd.read_csv(z.open("f1db-races-starting-grid-positions.csv"), low_memory=False)
         sprint_raw = pd.read_csv(z.open("f1db-races-sprint-race-results.csv"), low_memory=False)
+        sq_raw = pd.read_csv(z.open("f1db-races-sprint-qualifying-results.csv"), low_memory=False)
         fp1_raw = pd.read_csv(z.open("f1db-races-free-practice-1-results.csv"), low_memory=False)
         fp2_raw = pd.read_csv(z.open("f1db-races-free-practice-2-results.csv"), low_memory=False)
         fp3_raw = pd.read_csv(z.open("f1db-races-free-practice-3-results.csv"), low_memory=False)
@@ -226,16 +230,39 @@ def ingest_f1db(
         "sprint_points": pd.to_numeric(sp["points"], errors="coerce").fillna(0.0),
     })
 
+    # Sprint Qualifying (SQ1/SQ2/SQ3 — runs Friday afternoon BEFORE Main Quali in 2024+!)
+    sq = sq_raw[(sq_raw["year"] >= start_year) & (sq_raw["year"] <= end_year)].copy()
+    sq1 = pd.to_numeric(sq["q1Millis"], errors="coerce") / 1000.0
+    sq2 = pd.to_numeric(sq["q2Millis"], errors="coerce") / 1000.0
+    sq3 = pd.to_numeric(sq["q3Millis"], errors="coerce") / 1000.0
+    sqt = pd.to_numeric(sq["timeMillis"], errors="coerce") / 1000.0
+    best_sq = pd.concat([sq1, sq2, sq3, sqt], axis=1).min(axis=1)
+    sq_out = pd.DataFrame({
+        "race_id": sq["raceId"].astype(int),
+        "season": sq["year"].astype(int),
+        "round": sq["round"].astype(int),
+        "driver_id": sq["driverId"].astype(str),
+        "constructor_lineage": sq["constructorId"].map(canonical_constructor),
+        "sq_pos": pd.to_numeric(sq["positionDisplayOrder"], errors="coerce").fillna(20).astype(int),
+        "sq1_sec": sq1,
+        "sq2_sec": sq2,
+        "sq3_sec": sq3,
+        "best_sq_sec": best_sq,
+    })
+    sq_pole_t = sq_out.groupby(["season", "round"])["best_sq_sec"].transform("min")
+    sq_out["sq_gap_pct"] = ((sq_out["best_sq_sec"] - sq_pole_t) / sq_pole_t * 100.0).clip(0.0, 8.0)
+
     races_out.to_parquet(out_races, index=False)
     res_out.to_parquet(out_results, index=False)
     quali_out.to_parquet(out_quali, index=False)
     fp_out.to_parquet(out_fp, index=False)
     sprint_out.to_parquet(out_sprints, index=False)
+    sq_out.to_parquet(out_sq, index=False)
     grid_out.to_parquet(out_grid, index=False)
 
     print(
         f"[f1db] Saved {start_year}-{end_year}: races={len(races_out)}, results={len(res_out)}, "
-        f"quali={len(quali_out)}, practice={len(fp_out)}, sprints={len(sprint_out)}",
+        f"quali={len(quali_out)}, practice={len(fp_out)}, sprints={len(sprint_out)}, sprint_quali={len(sq_out)}",
         flush=True,
     )
     return {
@@ -244,5 +271,6 @@ def ingest_f1db(
         "qualifying": quali_out,
         "practice": fp_out,
         "sprints": sprint_out,
+        "sprint_qualifying": sq_out,
         "starting_grid": grid_out,
     }

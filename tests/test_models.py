@@ -65,3 +65,68 @@ def test_pole_leakage_guard_raises():
     df = _make_fake_races(2, 6)
     with pytest.raises(ValueError, match="LEAKAGE GUARD"):
         walk_forward_predict(df, stage="post_quali", target="pole", eval_seasons=(2024,))
+
+
+def test_pole_stage_features_zero_quali_leakage():
+    from slipstream.features import POLE_STAGE_FEATURES, STAGE2_QUALI_EXTRA
+
+    forbidden = set(STAGE2_QUALI_EXTRA) | {"quali_pos", "quali_gap_pct", "best_q_sec", "y_pole", "y_win", "position"}
+    for stage_name, cols in POLE_STAGE_FEATURES.items():
+        leaked = forbidden.intersection(cols)
+        assert not leaked, f"Leaked columns in POLE_STAGE_FEATURES[{stage_name}]: {leaked}"
+
+
+def test_pole_state_features_strictly_causal():
+    from slipstream.ratings import compute_pole_state_features
+
+    df = _make_fake_races(6, 8)
+    df["grid"] = df["quali_pos"]
+    df["circuit_id"] = "monza"
+    df["quali_gap_pct"] = (df["quali_pos"] - 1) * 0.25
+    df["comb_q_mu"] = df["f1"]
+    df["car_q_mu"] = df["f1"] * 0.7
+    df["car_q_fast"] = df["f1"] * 0.7
+    df["drv_q_mu"] = df["f1"] * 0.3
+    df["drv_q_vs_teammate"] = 0.0
+    df["car_circ_aff"] = 0.0
+    df["drv_circ_aff"] = 0.0
+
+    out1 = compute_pole_state_features(df)
+
+    # Perturb the LAST race's qualifying times drastically; earlier races MUST stay bitwise identical!
+    df2 = df.copy()
+    last_mask = (df2["season"] == df2["season"].max()) & (df2["round"] == df2["round"].max())
+    df2.loc[last_mask, "quali_gap_pct"] = 5.0 - df2.loc[last_mask, "quali_gap_pct"]
+    df2.loc[last_mask, "quali_pos"] = 9 - df2.loc[last_mask, "quali_pos"]
+    out2 = compute_pole_state_features(df2)
+
+    prior_mask = ~((out1["season"] == out1["season"].max()) & (out1["round"] == out1["round"].max()))
+    for col in ("pair_q_mu", "car_q_peak_mu", "drv_tm_q_fast", "drv_recent_poles", "car_recent_poles", "drv_circ_q_hist"):
+        assert np.allclose(out1.loc[prior_mask, col], out2.loc[prior_mask, col], equal_nan=True)
+
+
+def test_oof_temperature_calibration_runs():
+    rows = []
+    rng = np.random.default_rng(11)
+    for yr in range(2018, 2024):
+        for rnd in range(1, 9):
+            skill = np.linspace(1.8, -1.8, 10)
+            perf = skill + rng.gumbel(0, 0.8, size=10)
+            order = np.argsort(-perf)
+            ranks = np.empty(10, dtype=int)
+            ranks[order] = np.arange(1, 11)
+            for i in range(10):
+                rows.append({
+                    "season": yr,
+                    "round": rnd,
+                    "driver_id": f"d{i}",
+                    "quali_pos": int(ranks[i]),
+                    "y_pole": int(ranks[i] == 1),
+                    "f1": float(skill[i]),
+                })
+    df = pd.DataFrame(rows)
+    m = ConditionalLogitRaceModel(feature_cols=["f1"], l2_reg=2.0, pl_top_k=5).fit(df, rank_col="quali_pos", target_col="y_pole")
+    tau = m.calibrate_temperature_oof(df, rank_col="quali_pos", target_col="y_pole", n_cal_seasons=3)
+    assert 0.1 < tau < 5.0
+    p = m.predict_proba(df)
+    assert np.all(np.isfinite(p)) and np.all((p > 0) & (p < 1))
