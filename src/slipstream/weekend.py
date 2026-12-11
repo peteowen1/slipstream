@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,8 +37,69 @@ from .circuits import get_circuit_profile
 from .features import POLE_STAGE_FEATURES, STAGE_FEATURES, build_feature_table
 from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid
 from .models import ConditionalLogitRaceModel, simulate_race_markets
-from .paths import PROCESSED, ensure_dirs
+from .paths import PROCESSED, RAW, ensure_dirs
 from .ratings import F1KalmanEngine
+
+MODEL_VERSION = "slipstream_v1.3_kalman_openf1"
+R2_BUCKET = "inthegame-data"
+R2_PREFIX = "f1"
+R2_WEEKEND_KEY = f"{R2_PREFIX}/f1_weekend_forecast.json"
+
+OOS_PROVEN_STAGES: frozenset[str] = frozenset({"post_fp2", "post_quali"})
+
+EXPORT_STAGE_TO_MODEL_STAGE: dict[str, str] = {
+    "pre_weekend": "pre_weekend",
+    "post_fp2": "post_fp",
+    "post_fp": "post_fp",
+    "post_quali": "post_quali",
+}
+
+CANONICAL_EXPORT_STAGE: dict[str, str] = {
+    "pre_weekend": "pre_weekend",
+    "post_fp2": "post_fp2",
+    "post_fp": "post_fp2",
+    "post_quali": "post_quali",
+}
+
+MARKET_REGISTRY_IDS: dict[str, str] = {
+    "top_constructor": "slipstream_f1_top_constructor",
+    "race_winner": "slipstream_f1_race_winner",
+    "podium": "slipstream_f1_podium",
+    "top5": "slipstream_f1_top5",
+    "top10": "slipstream_f1_top10",
+    "pole": "slipstream_f1_pole",
+    "h2h": "slipstream_f1_h2h",
+}
+
+GP_ID_TO_NAME: dict[str, str] = {
+    "abu-dhabi": "Abu Dhabi Grand Prix",
+    "australia": "Australian Grand Prix",
+    "austria": "Austrian Grand Prix",
+    "azerbaijan": "Azerbaijan Grand Prix",
+    "bahrain": "Bahrain Grand Prix",
+    "barcelona-catalunya": "Barcelona-Catalunya Grand Prix",
+    "belgium": "Belgian Grand Prix",
+    "canada": "Canadian Grand Prix",
+    "china": "Chinese Grand Prix",
+    "emilia-romagna": "Emilia Romagna Grand Prix",
+    "great-britain": "British Grand Prix",
+    "hungary": "Hungarian Grand Prix",
+    "italy": "Italian Grand Prix",
+    "japan": "Japanese Grand Prix",
+    "las-vegas": "Las Vegas Grand Prix",
+    "mexico": "Mexico City Grand Prix",
+    "miami": "Miami Grand Prix",
+    "monaco": "Monaco Grand Prix",
+    "netherlands": "Dutch Grand Prix",
+    "portugal": "Portuguese Grand Prix",
+    "qatar": "Qatar Grand Prix",
+    "sao-paulo": "Sao Paulo Grand Prix",
+    "saudi-arabia": "Saudi Arabian Grand Prix",
+    "singapore": "Singapore Grand Prix",
+    "spain": "Spanish Grand Prix",
+    "turkey": "Turkish Grand Prix",
+    "united-states": "United States Grand Prix",
+}
 
 
 def _apply_grid_overrides(
@@ -505,3 +569,513 @@ def price_race_weekend(
         print(f"[weekend] Wrote {season} R{round_num} {race_name} ({stage}) -> {dest}", flush=True)
 
     return payload
+
+
+def normalize_export_stage(stage: str) -> tuple[str, str]:
+    """Return `(export_stage, model_stage)` mapping `post_fp`/`post_fp2` cleanly."""
+    key = str(stage or "").strip().lower()
+    if key not in EXPORT_STAGE_TO_MODEL_STAGE:
+        raise ValueError(
+            f"Unknown stage '{stage}'; expected one of pre_weekend, post_fp2, post_quali"
+        )
+    return CANONICAL_EXPORT_STAGE[key], EXPORT_STAGE_TO_MODEL_STAGE[key]
+
+
+def _fair_odds(p: float) -> float:
+    return round(1.0 / max(float(p), 1e-4), 2)
+
+
+def round_preserving_sum(
+    probs: list[float],
+    target_sum: float,
+    decimals: int = 6,
+) -> list[float]:
+    """Round probabilities in [0, 1] via largest-remainder so sum equals target_sum exactly."""
+    n = len(probs)
+    if n == 0:
+        return []
+    scale = 10**decimals
+    target_units = int(round(float(target_sum) * scale))
+    clamped = [min(1.0, max(0.0, float(p))) for p in probs]
+    scaled = [p * scale for p in clamped]
+    floors = [min(scale, max(0, math.floor(s))) for s in scaled]
+    rems = [s - f for s, f in zip(scaled, floors)]
+
+    diff = target_units - sum(floors)
+    while diff > 0:
+        elig = [i for i in range(n) if floors[i] < scale]
+        if not elig:
+            break
+        elig.sort(key=lambda i: (-rems[i], -scaled[i], i))
+        step = min(diff, len(elig))
+        for idx in elig[:step]:
+            floors[idx] += 1
+        diff -= step
+    while diff < 0:
+        elig = [i for i in range(n) if floors[i] > 0]
+        if not elig:
+            break
+        elig.sort(key=lambda i: (rems[i], scaled[i], i))
+        step = min(-diff, len(elig))
+        for idx in elig[:step]:
+            floors[idx] -= 1
+        diff += step
+
+    return [round(f / scale, decimals) for f in floors]
+
+
+def _clean_gp_name(gp_id: str | None, fallback_race_name: str) -> str:
+    if gp_id:
+        key = str(gp_id).strip().lower()
+        if key in GP_ID_TO_NAME:
+            return GP_ID_TO_NAME[key]
+        return f"{key.replace('-', ' ').title()} Grand Prix"
+    return str(fallback_race_name)
+
+
+def resolve_target_race(
+    feat_df: pd.DataFrame,
+    season: int | None = None,
+    round_num: int | None = None,
+    upcoming: bool = False,
+    now_utc: datetime | None = None,
+) -> tuple[int, int]:
+    """Resolve `(season, round)` for export, supporting auto-detection of upcoming or latest GP."""
+    if season is not None and round_num is not None:
+        return int(season), int(round_num)
+
+    if season is not None:
+        sub = feat_df[feat_df["season"] == int(season)]
+        if not sub.empty:
+            return int(season), int(sub["round"].max())
+        return int(season), 1
+
+    now = now_utc or datetime.now(timezone.utc)
+    if upcoming:
+        for cal in CALENDAR_2027:
+            dt = datetime.fromisoformat(f"{cal['date']}T15:00:00+00:00")
+            if dt >= now:
+                return 2027, int(cal["round"])
+        return 2027, int(CALENDAR_2027[0]["round"])
+
+    # Auto-detect: if an upcoming 2027 GP is within the next 10 days, select it;
+    # otherwise select the latest completed GP in historical features.
+    for cal in CALENDAR_2027:
+        dt = datetime.fromisoformat(f"{cal['date']}T15:00:00+00:00")
+        days_until = (dt - now).total_seconds() / 86400.0
+        if -1.0 <= days_until <= 10.0:
+            return 2027, int(cal["round"])
+
+    latest = feat_df.sort_values(["season", "round"]).iloc[-1]
+    return int(latest["season"]), int(latest["round"])
+
+
+def resolve_race_metadata(
+    season: int,
+    round_num: int,
+    fallback_race_name: str,
+    circuit_id: str,
+) -> tuple[str, str]:
+    """Return clean `(gp_name, race_start_utc)` from F1DB races table or 2027 calendar."""
+    races_path = RAW / "f1_races.parquet"
+    if races_path.exists():
+        races_df = pd.read_parquet(races_path)
+        rm = races_df[(races_df["season"] == int(season)) & (races_df["round"] == int(round_num))]
+        if not rm.empty:
+            row = rm.iloc[0]
+            gp_id = row.get("grandPrixId") if "grandPrixId" in rm.columns else None
+            gp_name = _clean_gp_name(gp_id, str(row.get("race_name", fallback_race_name)))
+            rdate = str(row.get("race_date") or "").strip()
+            rtime = str(row.get("race_time_utc") or "14:00:00Z").strip()
+            if rdate:
+                if not rtime.endswith("Z") and "+" not in rtime:
+                    rtime = f"{rtime}Z"
+                race_start_utc = f"{rdate}T{rtime}"
+            else:
+                race_start_utc = f"{season}-01-01T14:00:00Z"
+            return gp_name, race_start_utc
+
+    cal_match = [c for c in CALENDAR_2027 if int(c["round"]) == int(round_num)]
+    if cal_match:
+        gp_name = str(cal_match[0]["race_name"])
+        race_start_utc = f"{cal_match[0]['date']}T15:00:00Z"
+        return gp_name, race_start_utc
+
+    return str(fallback_race_name), f"{season}-03-14T15:00:00Z"
+
+
+def validate_weekend_forecast_payload(
+    payload: dict[str, Any],
+    tol: float = 1e-6,
+) -> None:
+    """Assert schema, probability sum invariants, and strict oos_proven gating."""
+    stage = payload["stage"]
+    if stage not in ("pre_weekend", "post_fp2", "post_quali"):
+        raise ValueError(f"Invalid export stage: {stage}")
+
+    markets = payload["markets"]
+    expected_sums = {
+        "top_constructor": 1.0,
+        "race_winner": 1.0,
+        "pole": 1.0,
+        "podium": 3.0,
+        "top5": 5.0,
+        "top10": 10.0,
+    }
+    for mkt_name, target_sum in expected_sums.items():
+        rows = markets[mkt_name]
+        if not rows:
+            raise ValueError(f"Market '{mkt_name}' is empty")
+        total = sum(float(r["p_model"]) for r in rows)
+        if abs(total - target_sum) > tol:
+            raise ValueError(
+                f"Market '{mkt_name}' probabilities sum to {total:.8f}, expected {target_sum:.1f}"
+            )
+        expected_proven = (mkt_name == "top_constructor") and (stage in OOS_PROVEN_STAGES)
+        expected_reg = MARKET_REGISTRY_IDS[mkt_name]
+        for r in rows:
+            p = float(r["p_model"])
+            if p < -tol or p > 1.0 + tol:
+                raise ValueError(f"Market '{mkt_name}' has out-of-range p_model={p}")
+            if r["registry_id"] != expected_reg:
+                raise ValueError(
+                    f"Market '{mkt_name}' has registry_id={r['registry_id']!r}, expected {expected_reg!r}"
+                )
+            if bool(r["oos_proven"]) is not expected_proven:
+                raise ValueError(
+                    f"Market '{mkt_name}' at stage='{stage}' has oos_proven={r['oos_proven']!r}, "
+                    f"expected {expected_proven!r}"
+                )
+
+    h2h_rows = markets["h2h"]
+    if not h2h_rows:
+        raise ValueError("Market 'h2h' is empty")
+    for r in h2h_rows:
+        pa = float(r["p_a"])
+        pb = float(r["p_b"])
+        if abs((pa + pb) - 1.0) > tol:
+            raise ValueError(f"H2H pair {r['driver_a']} vs {r['driver_b']} sums to {pa + pb:.8f}")
+        if r["registry_id"] != MARKET_REGISTRY_IDS["h2h"]:
+            raise ValueError(f"H2H row has unexpected registry_id={r['registry_id']!r}")
+        if r["oos_proven"] is not False:
+            raise ValueError("H2H rows must have oos_proven=False")
+
+
+def export_f1_weekend_forecast(
+    season: int | None = None,
+    round_num: int | None = None,
+    stage: str | None = None,
+    upcoming: bool = False,
+    grid_overrides: list[dict[str, Any]] | None = None,
+    is_wet: float | None = None,
+    n_sims: int = 10_000,
+    l2_reg: float = 6.0,
+    pl_top_k: int = 5,
+    gumbel_scale: float = 1.18,
+    seed: int = 42,
+    save: bool = True,
+    out_path: Path | None = None,
+    feat_df: pd.DataFrame | None = None,
+    engine: F1KalmanEngine | None = None,
+) -> dict[str, Any]:
+    """Export GP weekend forecasts in the stable betting hub schema using promoted v1.3 engine."""
+    ensure_dirs()
+    if feat_df is None or engine is None:
+        feat_df, engine = build_feature_table(save=False)
+
+    target_season, target_round = resolve_target_race(
+        feat_df=feat_df,
+        season=season,
+        round_num=round_num,
+        upcoming=upcoming,
+    )
+
+    match = feat_df[(feat_df["season"] == target_season) & (feat_df["round"] == target_round)].copy()
+    is_replay = not match.empty
+
+    if stage is None:
+        stage_in = "post_quali" if (is_replay or grid_overrides) else "pre_weekend"
+    else:
+        stage_in = stage
+    export_stage, model_stage = normalize_export_stage(stage_in)
+
+    if is_replay:
+        train_mask = (
+            (
+                (feat_df["season"] < target_season)
+                | ((feat_df["season"] == target_season) & (feat_df["round"] < target_round))
+            )
+            & (feat_df["season"] >= 2010)
+        )
+        train_df = feat_df[train_mask].copy()
+        race_df = match.sort_values("driver_id").reset_index(drop=True)
+        race_name = str(race_df["race_name"].iloc[0])
+        circuit_id = str(race_df["circuit_id"].iloc[0])
+        if is_wet is not None:
+            race_df["is_wet"] = float(is_wet)
+        if grid_overrides:
+            race_df = _apply_grid_overrides(race_df, grid_overrides, circuit_id)
+        wet_used = float(race_df["is_wet"].iloc[0]) if "is_wet" in race_df.columns else 0.0
+    else:
+        train_df = feat_df[feat_df["season"] >= 2010].copy()
+        cal_match = [c for c in CALENDAR_2027 if int(c["round"]) == int(target_round)]
+        if cal_match:
+            race_name = str(cal_match[0]["race_name"])
+            circuit_id = str(cal_match[0]["circuit_id"])
+        else:
+            race_name = f"Grand Prix Round {target_round}"
+            circuit_id = "bahrain"
+        lineup = get_2027_lineup_from_latest_grid()
+        wet_used = float(is_wet) if is_wet is not None else 0.0
+        race_df = _build_upcoming_race_df(
+            engine=engine,
+            season=target_season,
+            round_num=target_round,
+            race_name=race_name,
+            circuit_id=circuit_id,
+            lineup_df=lineup,
+            is_wet=wet_used,
+            grid_overrides=grid_overrides,
+        )
+
+    n_train_races = int(train_df[["season", "round"]].drop_duplicates().shape[0])
+    fcols = STAGE_FEATURES[model_stage]
+    race_model = ConditionalLogitRaceModel(
+        feature_cols=fcols,
+        l2_reg=l2_reg,
+        pl_top_k=pl_top_k,
+    ).fit(train_df, rank_col="position", target_col="y_win")
+    u_race = race_model.predict_utility(race_df)
+
+    # Strictly zero-leakage Pole model: NEVER uses post_quali features!
+    pole_stage_internal = "pre_weekend" if model_stage == "pre_weekend" else "post_fp"
+    pole_cols = [
+        c for c in POLE_STAGE_FEATURES[pole_stage_internal]
+        if c in train_df.columns and c in race_df.columns
+    ]
+    pole_l2 = 80.0 if pole_stage_internal == "pre_weekend" else 25.0
+    pole_model = ConditionalLogitRaceModel(
+        feature_cols=pole_cols,
+        l2_reg=pole_l2,
+        pl_top_k=pl_top_k,
+    ).fit(train_df, rank_col="quali_pos", target_col="y_pole")
+    pole_model.calibrate_temperature_oof(
+        train_df, rank_col="quali_pos", target_col="y_pole", n_cal_seasons=4
+    )
+    p_pole_arr = pole_model.predict_proba(race_df)
+    p_pole_map = dict(zip(race_df["driver_id"].astype(str), p_pole_arr.astype(float)))
+
+    sim_df, h2h_df = simulate_race_markets(
+        race_df,
+        utilities=u_race,
+        dnf_probs=race_df["est_dnf_prob"].to_numpy(),
+        epistemic_sd=race_df["comb_r_sd"].to_numpy(),
+        n_sims=n_sims,
+        gumbel_scale=gumbel_scale,
+        seed=seed,
+        return_h2h=True,
+    )
+    sim_df["grid"] = race_df["grid_clean"].astype(int).to_numpy()
+    sim_df["p_pole_raw"] = [float(p_pole_map.get(str(d), 0.0)) for d in sim_df["driver_id"]]
+
+    # 1. Top Constructor (exact sum == 1.0; oos_proven ONLY in post_fp2 / post_quali)
+    top_con_proven = export_stage in OOS_PROVEN_STAGES
+    con_meta = []
+    for cid, grp in sim_df.groupby("constructor_lineage"):
+        con_meta.append({
+            "constructor": str(grp["constructor_name"].iloc[0]),
+            "constructor_id": str(cid),
+            "drivers": grp["driver_code"].astype(str).tolist(),
+            "p_raw": float(grp["sim_p_top_constructor"].iloc[0]),
+            "exp_pts": round(float(grp["sim_exp_pts"].sum()), 2),
+        })
+    con_meta.sort(key=lambda x: (-x["p_raw"], -x["exp_pts"], x["constructor"]))
+    con_probs = round_preserving_sum([c["p_raw"] for c in con_meta], target_sum=1.0, decimals=6)
+    top_constructor_rows = [
+        {
+            "constructor": c["constructor"],
+            "constructor_id": c["constructor_id"],
+            "drivers": c["drivers"],
+            "p_model": p_val,
+            "fair_odds": _fair_odds(p_val),
+            "exp_pts": c["exp_pts"],
+            "registry_id": MARKET_REGISTRY_IDS["top_constructor"],
+            "oos_proven": top_con_proven,
+        }
+        for c, p_val in zip(con_meta, con_probs)
+    ]
+
+    # 2. Driver finish markets (race_winner=1.0, podium=3.0, top5=5.0, top10=10.0)
+    def _build_driver_market(
+        col: str,
+        mkt_key: str,
+        target_sum: float,
+        include_grid: bool = True,
+    ) -> list[dict[str, Any]]:
+        ordered = sim_df.sort_values([col, "sim_exp_pos", "driver_id"], ascending=[False, True, True])
+        probs = round_preserving_sum(
+            ordered[col].astype(float).tolist(),
+            target_sum=min(target_sum, float(len(ordered))),
+            decimals=6,
+        )
+        rows_out = []
+        for (_, r), p_val in zip(ordered.iterrows(), probs):
+            item: dict[str, Any] = {
+                "driver": str(r["driver_name"]),
+                "driver_id": str(r["driver_id"]),
+                "driver_code": str(r["driver_code"]),
+                "constructor": str(r["constructor_name"]),
+                "constructor_id": str(r["constructor_lineage"]),
+            }
+            if include_grid:
+                item["grid"] = int(r["grid"])
+            item["p_model"] = p_val
+            item["fair_odds"] = _fair_odds(p_val)
+            item["registry_id"] = MARKET_REGISTRY_IDS[mkt_key]
+            item["oos_proven"] = False
+            rows_out.append(item)
+        return rows_out
+
+    race_winner_rows = _build_driver_market("sim_p_win", "race_winner", 1.0)
+    podium_rows = _build_driver_market("sim_p_podium", "podium", 3.0)
+    top5_rows = _build_driver_market("sim_p_top5", "top5", 5.0)
+    top10_rows = _build_driver_market("sim_p_top10", "top10", 10.0)
+    pole_rows = _build_driver_market("p_pole_raw", "pole", 1.0, include_grid=False)
+
+    # 3. Curated Driver H2H pairs (exact p_a + p_b == 1.0)
+    raw_pairs = _extract_top_h2h_pairs(sim_df, h2h_df, max_cross_pairs=10)
+    h2h_rows = []
+    for pair in raw_pairs:
+        da = pair["driver_a"]
+        db = pair["driver_b"]
+        p_a_raw = float(h2h_df.loc[da, db])
+        p_a = round(min(1.0, max(0.0, p_a_raw)), 6)
+        p_b = round(1.0 - p_a, 6)
+        h2h_rows.append({
+            "driver_a": pair["driver_a_name"],
+            "driver_b": pair["driver_b_name"],
+            "driver_a_id": da,
+            "driver_b_id": db,
+            "driver_a_code": pair["driver_a_code"],
+            "driver_b_code": pair["driver_b_code"],
+            "driver_a_constructor": pair["driver_a_team"],
+            "driver_b_constructor": pair["driver_b_team"],
+            "matchup_type": pair["matchup_type"],
+            "p_a": p_a,
+            "p_b": p_b,
+            "fair_odds_a": _fair_odds(p_a),
+            "fair_odds_b": _fair_odds(p_b),
+            "registry_id": MARKET_REGISTRY_IDS["h2h"],
+            "oos_proven": False,
+        })
+
+    gp_name, race_start_utc = resolve_race_metadata(
+        season=target_season,
+        round_num=target_round,
+        fallback_race_name=race_name,
+        circuit_id=circuit_id,
+    )
+
+    payload: dict[str, Any] = {
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_version": MODEL_VERSION,
+        "season": int(target_season),
+        "round": int(target_round),
+        "gp_name": gp_name,
+        "official_race_name": race_name,
+        "circuit_id": circuit_id,
+        "race_start_utc": race_start_utc,
+        "mode": "replay" if is_replay else "live",
+        "stage": export_stage,
+        "pole_stage": "pre_weekend" if pole_stage_internal == "pre_weekend" else "post_fp2",
+        "pole_closed": export_stage == "post_quali",
+        "is_wet": round(wet_used, 3),
+        "n_sims": int(n_sims),
+        "n_train_races": n_train_races,
+        "coherence": {
+            "top_constructor": round(sum(r["p_model"] for r in top_constructor_rows), 6),
+            "race_winner": round(sum(r["p_model"] for r in race_winner_rows), 6),
+            "podium": round(sum(r["p_model"] for r in podium_rows), 6),
+            "top5": round(sum(r["p_model"] for r in top5_rows), 6),
+            "top10": round(sum(r["p_model"] for r in top10_rows), 6),
+            "pole": round(sum(r["p_model"] for r in pole_rows), 6),
+            "h2h_max_sum_err": round(
+                max((abs(r["p_a"] + r["p_b"] - 1.0) for r in h2h_rows), default=0.0), 8
+            ),
+        },
+        "markets": {
+            "top_constructor": top_constructor_rows,
+            "race_winner": race_winner_rows,
+            "podium": podium_rows,
+            "top5": top5_rows,
+            "top10": top10_rows,
+            "pole": pole_rows,
+            "h2h": h2h_rows,
+        },
+    }
+
+    validate_weekend_forecast_payload(payload)
+
+    if save:
+        dest = out_path or (PROCESSED / "f1_weekend_forecast.json")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(
+            f"[export] Wrote {target_season} R{target_round} {gp_name} ({export_stage}) -> {dest}",
+            flush=True,
+        )
+
+    return payload
+
+
+def build_wrangler_r2_put_cmd(
+    local_path: Path,
+    bucket: str = R2_BUCKET,
+    object_key: str = R2_WEEKEND_KEY,
+) -> list[str]:
+    """Build the `npx wrangler r2 object put` command with a strict `f1/` prefix guard."""
+    key_clean = object_key.lstrip("/")
+    if not key_clean.startswith(f"{R2_PREFIX}/"):
+        raise ValueError(f"Refusing to write outside '{R2_PREFIX}/' prefix: {key_clean}")
+    npx_bin = shutil.which("npx") or "npx"
+    return [
+        npx_bin,
+        "wrangler",
+        "r2",
+        "object",
+        "put",
+        f"{bucket}/{key_clean}",
+        "--file",
+        str(local_path),
+        "--content-type",
+        "application/json",
+        "--remote",
+    ]
+
+
+def upload_weekend_forecast_r2(
+    local_path: Path,
+    bucket: str = R2_BUCKET,
+    object_key: str = R2_WEEKEND_KEY,
+    timeout: int = 60,
+) -> tuple[bool, str]:
+    """Upload `f1_weekend_forecast.json` to Cloudflare R2 via Wrangler CLI."""
+    if not local_path.exists():
+        return False, f"missing local file: {local_path}"
+    try:
+        cmd = build_wrangler_r2_put_cmd(local_path=local_path, bucket=bucket, object_key=object_key)
+    except ValueError as exc:
+        return False, str(exc)
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode == 0:
+        out = (proc.stdout or proc.stderr or "uploaded").strip()
+        return True, out
+    err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+    return False, err
