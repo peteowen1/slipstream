@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from .circuits import canonical_constructor, get_circuit_profile
-from .ratings import F1KalmanEngine
+from .ratings import F1KalmanEngine, veteran_age_drift
 
 FIA_RACE_PTS = np.array([25, 18, 15, 12, 10, 8, 6, 4, 2, 1], dtype=np.float64)
 FIA_SPRINT_PTS = np.array([8, 7, 6, 5, 4, 3, 2, 1], dtype=np.float64)
@@ -47,6 +47,16 @@ class SeasonSimConfig:
     # Empirically measured off-season mean reversion toward grid mean
     car_reversion: float = 0.863
     drv_reversion: float = 0.95
+    # Missed-season inactivity reversion & variance inflation (consistent with F1KalmanEngine)
+    drv_inactive_reversion: float = 0.78
+    drv_inactive_var_boost: float = 0.050
+    # Cap symmetric season-level upside SD for non-rookie returning veterans so high
+    # epistemic uncertainty (q_var -> 0.60) cannot buy spurious WDC win probability.
+    drv_veteran_sim_sd_cap: float = 0.26
+    # Gentle empirical post-38 age drift on veteran/comeback projections
+    veteran_age_onset: float = 38.0
+    veteran_age_drift_per_yr: float = -0.025
+    veteran_age_max_penalty: float = -0.80
     seed: int = 2027
 
 
@@ -56,6 +66,7 @@ def simulate_season_championships(
     calendar_df: pd.DataFrame,
     cfg: SeasonSimConfig | None = None,
     apply_offseason: bool = True,
+    season: int | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Simulate an entire F1 season (WDC & WCC) from current Kalman states.
 
@@ -107,6 +118,15 @@ def simulate_season_championships(
             car_sd[ci] = 0.85
             car_dnf[ci] = 0.10
 
+    # Resolve target season for missed-season inactivity decay & post-38 age drift
+    target_season: int | None = int(season) if season is not None else None
+    if target_season is None and "date" in calendar_df.columns and len(calendar_df):
+        first_dt = str(calendar_df["date"].iloc[0])
+        if len(first_dt) >= 4 and first_dt[:4].isdigit():
+            target_season = int(first_dt[:4])
+    if target_season is None and engine.current_season is not None:
+        target_season = int(engine.current_season) + (1 if apply_offseason else 0)
+
     drv_base = np.zeros(n_drv, dtype=np.float64)
     drv_sd = np.zeros(n_drv, dtype=np.float64)
     drv_dnf = np.zeros(n_drv, dtype=np.float64)
@@ -114,15 +134,54 @@ def simulate_season_championships(
 
     for di, row in lineup.iterrows():
         did = str(row["driver_id"])
+        row_dob = str(row.get("driver_dob", ""))
+        row_dob_yr = float(row_dob[:4]) if (len(row_dob) >= 4 and row_dob[:4].isdigit()) else np.nan
         if did in engine.drivers:
             st = engine.drivers[did]
             raw_mu = 0.42 * st.q_mu + 0.58 * st.r_mu
-            drv_base[di] = raw_mu * (cfg.drv_reversion if apply_offseason else 1.0)
-            drv_sd[di] = float(np.sqrt(max(0.5 * (st.q_var + st.r_var), 0.02)))
-            drv_dnf[di] = float(np.clip(st.dnf_num / max(st.dnf_den, 1.0), 0.02, 0.16))
+            if apply_offseason and target_season is not None and st.last_season > 0:
+                if engine.current_season is not None:
+                    prev_s = int(engine.current_season)
+                    step_y = max(1, target_season - prev_s)
+                    n_act = 1 if (prev_s <= st.last_season and target_season >= st.last_season + 1) else 0
+                    n_inact = max(0, step_y - n_act)
+                else:
+                    gap_s = max(1, target_season - st.last_season)
+                    n_act = 1
+                    n_inact = max(0, gap_s - 1)
+                rev = (cfg.drv_reversion ** n_act) * (cfg.drv_inactive_reversion ** n_inact)
+                var_add = n_inact * cfg.drv_inactive_var_boost
+            else:
+                rev = cfg.drv_reversion if apply_offseason else 1.0
+                var_add = 0.0
+            dob_yr = st.dob_year if np.isfinite(st.dob_year) else row_dob_yr
+            age_drift = 0.0
+            if target_season is not None and np.isfinite(dob_yr):
+                age_now = float(target_season) - float(dob_yr)
+                age_ref = (float(st.last_season) - float(dob_yr)) if st.last_season > 0 else None
+                age_drift = veteran_age_drift(
+                    age_now=age_now,
+                    age_ref=age_ref,
+                    onset_age=cfg.veteran_age_onset,
+                    drift_per_yr=cfg.veteran_age_drift_per_yr,
+                    max_penalty=cfg.veteran_age_max_penalty,
+                )
+            drv_base[di] = raw_mu * rev + age_drift
+            raw_sd = float(np.sqrt(min(0.60, max(0.5 * (st.q_var + st.r_var), 0.02) + var_add)))
             drv_is_rookie[di] = st.starts < 8
+            drv_sd[di] = raw_sd if drv_is_rookie[di] else min(raw_sd, cfg.drv_veteran_sim_sd_cap)
+            drv_dnf[di] = float(np.clip(st.dnf_num / max(st.dnf_den, 1.0), 0.02, 0.16))
         else:
-            drv_base[di] = -0.20
+            age_drift = 0.0
+            if target_season is not None and np.isfinite(row_dob_yr):
+                age_drift = veteran_age_drift(
+                    age_now=float(target_season) - float(row_dob_yr),
+                    age_ref=None,
+                    onset_age=cfg.veteran_age_onset,
+                    drift_per_yr=cfg.veteran_age_drift_per_yr,
+                    max_penalty=cfg.veteran_age_max_penalty,
+                )
+            drv_base[di] = -0.20 + age_drift
             drv_sd[di] = 0.45
             drv_dnf[di] = 0.075
             drv_is_rookie[di] = True

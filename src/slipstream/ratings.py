@@ -71,6 +71,13 @@ class KalmanConfig:
     q_drv_offseason: float = 0.010
     car_offseason_shrink: float = 0.68
     drv_offseason_shrink: float = 0.95
+    # Missed-season inactivity decay (applied when new_season - d.last_season > 1)
+    drv_inactive_shrink: float = 0.78
+    q_drv_inactive: float = 0.050
+    # Empirical post-38 veteran age drift (rating units per unobserved year past age 38)
+    veteran_age_onset: float = 38.0
+    veteran_age_drift_per_yr: float = -0.025
+    veteran_age_max_penalty: float = -0.80
     # Major regulation reset extra shock multiplier (2014, 2022, 2026: car resets almost to zero!)
     reg_reset_q_boost: float = 0.85
     reg_reset_shrink_extra: float = 0.82
@@ -123,6 +130,32 @@ class EntityState:
     recent_podiums: float = 0.0
     # Driver DOB year (for age curve)
     dob_year: float = np.nan
+
+
+def veteran_age_drift(
+    age_now: float,
+    age_ref: float | None = None,
+    onset_age: float = 38.0,
+    drift_per_yr: float = -0.025,
+    max_penalty: float = -0.80,
+) -> float:
+    """Gentle empirical post-38 age drift for veteran and comeback driver projections.
+
+    Only unobserved years elapsed past ``max(onset_age, age_ref)`` accrue drift so
+    active veterans (Alonso, Hamilton) whose Kalman state already tracks recent pace
+    are not double-penalized, while multi-year retired comeback drivers receive a
+    realistic physical decline.
+    """
+    if not np.isfinite(age_now) or float(age_now) <= float(onset_age):
+        return 0.0
+    if age_ref is not None and np.isfinite(age_ref):
+        base_age = max(float(onset_age), float(age_ref))
+    else:
+        base_age = float(onset_age)
+    unobserved_yrs = max(0.0, float(age_now) - base_age)
+    if unobserved_yrs <= 0.0:
+        return 0.0
+    return float(max(float(max_penalty), float(drift_per_yr) * unobserved_yrs))
 
 
 def _normalize_race_finish_score(df_race: pd.DataFrame) -> pd.Series:
@@ -248,13 +281,27 @@ class F1KalmanEngine:
             c.dnf_num = c.dnf_num * 0.65 + self.cfg.mech_dnf_prior_rate * self.cfg.mech_dnf_prior_n * 0.35
             c.dnf_den = c.dnf_den * 0.65 + self.cfg.mech_dnf_prior_n * 0.35
 
+        prev_season = self.current_season if self.current_season is not None else (new_season - 1)
+        step_years = max(1, int(new_season) - int(prev_season))
+
         for d in self.drivers.values():
-            d.q_mu *= self.cfg.drv_offseason_shrink
-            d.r_mu *= self.cfg.drv_offseason_shrink
+            # Differentiate active offseason (new_season - last_season == 1: 0.95 shrink, +0.010 var)
+            # from missed seasons / inactivity (new_season - last_season > 1: 0.78 shrink, +0.050 var
+            # per missed season) so long-retired drivers decay cleanly toward 0 instead of stalling.
+            if d.last_season > 0:
+                n_active = 1 if (prev_season <= d.last_season and new_season >= d.last_season + 1) else 0
+                n_inactive = max(0, step_years - n_active)
+            else:
+                n_active = step_years
+                n_inactive = 0
+            drv_shrink = (self.cfg.drv_offseason_shrink ** n_active) * (self.cfg.drv_inactive_shrink ** n_inactive)
+            drv_q = n_active * self.cfg.q_drv_offseason + n_inactive * self.cfg.q_drv_inactive
+            d.q_mu *= drv_shrink
+            d.r_mu *= drv_shrink
             d.q_fast = d.q_mu
             d.r_fast = d.r_mu
-            d.q_var = min(d.q_var + self.cfg.q_drv_offseason, 0.60)
-            d.r_var = min(d.r_var + self.cfg.q_drv_offseason, 0.60)
+            d.q_var = min(d.q_var + drv_q, 0.60)
+            d.r_var = min(d.r_var + drv_q, 0.60)
             d.season_pts = 0.0
             d.season_starts = 0
             d.dnf_num = d.dnf_num * 0.80 + self.cfg.crash_dnf_prior_rate * self.cfg.crash_dnf_prior_n * 0.20
