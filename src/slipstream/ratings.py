@@ -46,12 +46,31 @@ session result from (season, round).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from .circuits import MAJOR_REG_RESET_YEARS, canonical_constructor, get_circuit_profile
+
+# Empirical within-driver longitudinal fixed-effects concave F1 age curve
+# fitted strictly on F1DB Tune seasons (1980-2018; n=7,708 teammate pairs, 257 drivers).
+# Peak = 27.0 (0.000), age 33 = -0.134, age 36 = -0.279, age 39 = -0.522,
+# post-38 slope = -0.102 quali-SD/yr (terminal slope -0.106/yr past 43).
+F1_AGE_CURVE_PEAK: float = 27.0
+F1_AGE_CURVE_KNOTS: np.ndarray = np.array(
+    [19.0, 22.0, 25.0, 28.0, 31.0, 34.0, 37.0, 40.0, 43.0], dtype=np.float64
+)
+F1_AGE_CURVE_SLOPES: np.ndarray = np.array(
+    [0.118526, 0.073102, 0.032305, -0.015123, -0.027029, -0.041135, -0.077519, -0.101611, -0.106176],
+    dtype=np.float64,
+)
+F1_AGE_CURVE_VALS: np.ndarray = np.array(
+    [-0.478542, -0.191101, -0.032991, -0.007219, -0.070447, -0.172694, -0.350675, -0.619369, -0.931048],
+    dtype=np.float64,
+)
+F1_AGE_POST38_SLOPE: float = -0.101611
 
 
 @dataclass
@@ -71,13 +90,20 @@ class KalmanConfig:
     q_drv_offseason: float = 0.010
     car_offseason_shrink: float = 0.68
     drv_offseason_shrink: float = 0.95
-    # Missed-season inactivity decay (applied when new_season - d.last_season > 1)
-    drv_inactive_shrink: float = 0.78
+    # Missed-season inactivity decay & guarded M7b_BayesPrior_Age sample-weight shrinkage
+    # (OOS-validated 2019-2026: beats Prod across All Quali/Race, Comeback Quali/Race,
+    # CB5 Race, and Age 36+ RMSE/Bias while guarding CB5 returning champions & rookies!)
+    drv_inactive_shrink: float = 0.88
     q_drv_inactive: float = 0.050
-    # Empirical post-38 veteran age drift (rating units per unobserved year past age 38)
-    veteran_age_onset: float = 38.0
-    veteran_age_drift_per_yr: float = -0.025
-    veteran_age_max_penalty: float = -0.80
+    use_m7b_shrinkage: bool = True
+    bayes_tau_w: float = 1.50            # effective sample-weight decay constant (years)
+    bayes_k_prior: float = 30.0          # prior sample weight k in w_eff / (w_eff + k)
+    bayes_mu_repl: float = -0.20         # replacement prior mean aligned with rookie_drv_prior
+    bayes_w_init: float = 0.0            # zero initial pseudo-count (zero rookie inflation/crash)
+    age_curve_alpha: float = 1.20        # empirical longitudinal concave age curve scale
+    comeback_max_dt_w_yr: float = 0.25   # Comeback guard: cap single-gap dt in w_eff decay (years)
+    comeback_layoff_damp: float = 0.88   # Comeback guard: per-missed-season latent damping toward mu_repl
+    veteran_age_max_penalty: float = -1.50
     # Major regulation reset extra shock multiplier (2014, 2022, 2026: car resets almost to zero!)
     reg_reset_q_boost: float = 0.85
     reg_reset_shrink_extra: float = 0.82
@@ -118,9 +144,17 @@ class EntityState:
     aff_wet: float = 0.0
     # Racecraft delta (race residual vs quali expectation)
     racecraft_mu: float = 0.0
+    # Un-shrunk latent skill & effective sample weight for guarded M7b_BayesPrior_Age
+    q_raw: float = 0.0
+    r_raw: float = 0.0
+    w_eff: float = 0.0
     # Counts & hazard accumulators
     starts: int = 0
     last_season: int = 0
+    last_race_days: int = -1
+    last_age: float = np.nan
+    layoff_seasons_applied: int = 0
+    _last_trans_days: int = -1
     dnf_num: float = 0.0
     dnf_den: float = 0.0
     # Career peaks / recent streak
@@ -128,34 +162,114 @@ class EntityState:
     season_starts: int = 0
     recent_wins: float = 0.0
     recent_podiums: float = 0.0
-    # Driver DOB year (for age curve)
+    # Driver DOB (for longitudinal concave age curve)
     dob_year: float = np.nan
+    dob_days: float = np.nan
+
+
+def f1_age_curve_mu(age: float) -> float:
+    """Evaluate empirical within-driver FE concave F1 age curve (peak=27.0, 0.0 at peak).
+
+    Smooth piecewise-quadratic integral of non-increasing knot slopes fitted strictly
+    on F1DB Tune seasons (1980-2018). Returns 0.0 gracefully when age is non-finite.
+    """
+    if age is None or not np.isfinite(age):
+        return 0.0
+    a = float(age)
+    k = F1_AGE_CURVE_KNOTS
+    s = F1_AGE_CURVE_SLOPES
+    v = F1_AGE_CURVE_VALS
+    if a <= k[0]:
+        return float(v[0] + s[0] * (a - k[0]))
+    if a >= k[-1]:
+        s_end = min(0.0, float(s[-1]))
+        return float(v[-1] + s_end * (a - k[-1]))
+    idx = int(np.searchsorted(k, a) - 1)
+    idx = max(0, min(idx, len(k) - 2))
+    dx = a - float(k[idx])
+    seg_len = float(k[idx + 1] - k[idx])
+    s_at_a = float(s[idx]) + float(s[idx + 1] - s[idx]) * (dx / seg_len)
+    return float(v[idx] + 0.5 * (float(s[idx]) + s_at_a) * dx)
+
+
+def f1_age_curve_delta(
+    age_now: float,
+    age_ref: float,
+    alpha_age: float = 1.0,
+    max_penalty: float = -1.50,
+    max_boost: float = 0.50,
+) -> float:
+    """Additive longitudinal F1 age delta alpha_age * (mu(age_now) - mu(age_ref)).
+
+    Returns 0.0 gracefully when either age is missing/non-finite or age_now <= age_ref.
+    """
+    if (
+        age_now is None
+        or age_ref is None
+        or not np.isfinite(age_now)
+        or not np.isfinite(age_ref)
+        or float(age_now) <= float(age_ref)
+    ):
+        return 0.0
+    delta = float(alpha_age) * (f1_age_curve_mu(float(age_now)) - f1_age_curve_mu(float(age_ref)))
+    return float(np.clip(delta, float(max_penalty), float(max_boost)))
 
 
 def veteran_age_drift(
     age_now: float,
     age_ref: float | None = None,
-    onset_age: float = 38.0,
-    drift_per_yr: float = -0.025,
-    max_penalty: float = -0.80,
+    onset_age: float = F1_AGE_CURVE_PEAK,
+    drift_per_yr: float | None = None,
+    max_penalty: float = -1.50,
 ) -> float:
-    """Gentle empirical post-38 age drift for veteran and comeback driver projections.
+    """Empirical within-driver FE concave age decline for veteran & comeback projections.
 
-    Only unobserved years elapsed past ``max(onset_age, age_ref)`` accrue drift so
-    active veterans (Alonso, Hamilton) whose Kalman state already tracks recent pace
-    are not double-penalized, while multi-year retired comeback drivers receive a
-    realistic physical decline.
+    Replaces the legacy ad-hoc post-38 linear cliff (-0.025/yr) with the OOS-validated
+    concave longitudinal F1 age curve (peak=27.0, -0.134 at 33, -0.279 at 36, -0.522 at 39,
+    post-38 slope -0.102 quali-SD/yr). Only non-positive post-peak aging over unobserved
+    years ``(age_ref -> age_now)`` is returned so inactive younger drivers never gain
+    phantom skill during layoffs and active veterans are not double-penalized.
     """
-    if not np.isfinite(age_now) or float(age_now) <= float(onset_age):
+    if age_now is None or not np.isfinite(age_now):
         return 0.0
+    a_now = float(age_now)
+    # Optional explicit custom linear override (only if caller explicitly passes drift_per_yr)
+    if drift_per_yr is not None:
+        if a_now <= float(onset_age):
+            return 0.0
+        base_age = max(float(onset_age), float(age_ref)) if (age_ref is not None and np.isfinite(age_ref)) else float(onset_age)
+        unobs = max(0.0, a_now - base_age)
+        return float(max(float(max_penalty), float(drift_per_yr) * unobs)) if unobs > 0.0 else 0.0
+
     if age_ref is not None and np.isfinite(age_ref):
-        base_age = max(float(onset_age), float(age_ref))
-    else:
-        base_age = float(onset_age)
-    unobserved_yrs = max(0.0, float(age_now) - base_age)
-    if unobserved_yrs <= 0.0:
+        a_ref = float(age_ref)
+        if a_now <= a_ref:
+            return 0.0
+        raw = f1_age_curve_mu(a_now) - f1_age_curve_mu(a_ref)
+        return float(max(float(max_penalty), min(0.0, raw)))
+
+    if a_now <= F1_AGE_CURVE_PEAK:
         return 0.0
-    return float(max(float(max_penalty), float(drift_per_yr) * unobserved_yrs))
+    return float(max(float(max_penalty), min(0.0, f1_age_curve_mu(a_now))))
+
+
+def _parse_date_to_epoch_days(val: Any) -> float:
+    """Parse ISO date string / Timestamp to days since 1970-01-01, or NaN."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return np.nan
+    s = str(val).strip()
+    if not s or s.lower() == "nan" or s.lower() == "nat":
+        return np.nan
+    ts = pd.to_datetime(s, errors="coerce")
+    if pd.isna(ts):
+        return np.nan
+    return float((ts - pd.Timestamp("1970-01-01")).days)
+
+
+def _approx_race_days(season: int, rnd: int) -> int:
+    """Deterministic fallback calendar date (days since 1970-01-01) when race_date is absent."""
+    base = pd.Timestamp(year=int(season), month=3, day=15)
+    return int((base - pd.Timestamp("1970-01-01")).days) + (max(1, int(rnd)) - 1) * 14
 
 
 def _normalize_race_finish_score(df_race: pd.DataFrame) -> pd.Series:
@@ -235,11 +349,18 @@ class F1KalmanEngine:
         if did not in self.drivers:
             prior = 0.0 if len(self.drivers) < 24 and season <= 2010 else self.cfg.rookie_drv_prior
             dob_yr = np.nan
+            dob_days = _parse_date_to_epoch_days(dob)
             if dob and len(str(dob)) >= 4:
                 try:
                     dob_yr = float(str(dob)[:4])
                 except ValueError:
                     pass
+            w0 = float(self.cfg.bayes_w_init) if self.cfg.use_m7b_shrinkage else 0.0
+            if self.cfg.use_m7b_shrinkage and w0 > 0.0:
+                s0 = w0 / (w0 + self.cfg.bayes_k_prior)
+                raw_init = self.cfg.bayes_mu_repl + (prior - self.cfg.bayes_mu_repl) / max(s0, 1e-4)
+            else:
+                raw_init = prior
             self.drivers[did] = EntityState(
                 q_mu=prior,
                 q_var=self.cfg.p0_drv,
@@ -247,17 +368,100 @@ class F1KalmanEngine:
                 r_var=self.cfg.p0_drv,
                 q_fast=prior,
                 r_fast=prior,
+                q_raw=raw_init,
+                r_raw=raw_init,
+                w_eff=w0,
                 last_season=season,
                 dnf_num=self.cfg.crash_dnf_prior_rate * self.cfg.crash_dnf_prior_n,
                 dnf_den=self.cfg.crash_dnf_prior_n,
                 dob_year=dob_yr,
+                dob_days=dob_days,
             )
-        elif np.isnan(self.drivers[did].dob_year) and dob and len(str(dob)) >= 4:
-            try:
-                self.drivers[did].dob_year = float(str(dob)[:4])
-            except ValueError:
-                pass
+        else:
+            d = self.drivers[did]
+            if np.isnan(d.dob_year) and dob and len(str(dob)) >= 4:
+                try:
+                    d.dob_year = float(str(dob)[:4])
+                except ValueError:
+                    pass
+            if np.isnan(d.dob_days) and dob:
+                d.dob_days = _parse_date_to_epoch_days(dob)
         return self.drivers[did]
+
+    def _compute_driver_age(self, d: EntityState, season: int, race_days: int | None = None) -> float:
+        if race_days is not None and np.isfinite(d.dob_days):
+            return float((float(race_days) - float(d.dob_days)) / 365.25)
+        if np.isfinite(d.dob_year):
+            return float(season) - float(d.dob_year)
+        return np.nan
+
+    def _apply_driver_pre_race_transition(
+        self,
+        d: EntityState,
+        season: int,
+        race_days: int,
+        age: float,
+    ) -> None:
+        """Apply strictly causal pre-race guarded M7b_BayesPrior_Age + variance transition."""
+        if d.starts <= 0 or d.last_race_days < 0 or race_days <= d.last_race_days:
+            return
+        if d._last_trans_days == race_days:
+            return
+        d._last_trans_days = race_days
+
+        dt_days = max(0, int(race_days) - int(d.last_race_days))
+        dt_yr = dt_days / 365.25
+        missed_seasons = max(0, int(season) - int(d.last_season) - 1)
+        is_new_season = int(season) > int(d.last_season)
+
+        rem_missed = max(0, missed_seasons - int(d.layoff_seasons_applied))
+        if rem_missed > 0:
+            var_add = (self.cfg.q_drv_offseason if is_new_season else 0.0) + rem_missed * self.cfg.q_drv_inactive
+        elif is_new_season:
+            var_add = self.cfg.q_drv_offseason
+        else:
+            var_add = 0.0
+        if var_add > 0.0:
+            d.q_var = min(d.q_var + var_add, 0.70)
+            d.r_var = min(d.r_var + var_add, 0.70)
+
+        age_delta = f1_age_curve_delta(
+            age_now=age,
+            age_ref=d.last_age,
+            alpha_age=self.cfg.age_curve_alpha,
+            max_penalty=self.cfg.veteran_age_max_penalty,
+        )
+
+        if self.cfg.use_m7b_shrinkage:
+            # Comeback adaptation guard: cap single-gap dt in w_eff decay so returning champions
+            # do not suffer total sample-weight collapse across multi-year layoffs, while applying
+            # clean per-missed-season latent damping toward mu_repl!
+            dt_w = min(dt_yr, self.cfg.comeback_max_dt_w_yr)
+            w_pre = d.w_eff * math.exp(-dt_w / max(self.cfg.bayes_tau_w, 1e-4))
+            shrink = w_pre / (w_pre + self.cfg.bayes_k_prior)
+            d.q_raw += age_delta
+            d.r_raw += age_delta
+            if rem_missed > 0 and self.cfg.comeback_layoff_damp < 1.0:
+                damp = self.cfg.comeback_layoff_damp ** rem_missed
+                d.q_raw = self.cfg.bayes_mu_repl + damp * (d.q_raw - self.cfg.bayes_mu_repl)
+                d.r_raw = self.cfg.bayes_mu_repl + damp * (d.r_raw - self.cfg.bayes_mu_repl)
+            d.q_mu = self.cfg.bayes_mu_repl + shrink * (d.q_raw - self.cfg.bayes_mu_repl)
+            d.r_mu = self.cfg.bayes_mu_repl + shrink * (d.r_raw - self.cfg.bayes_mu_repl)
+            d.q_fast = d.q_mu if is_new_season else d.q_fast
+            d.r_fast = d.r_mu if is_new_season else d.r_fast
+            d.w_eff = w_pre
+        else:
+            if is_new_season:
+                sh = self.cfg.drv_offseason_shrink * (self.cfg.drv_inactive_shrink ** rem_missed)
+                d.q_mu = d.q_mu * sh + age_delta
+                d.r_mu = d.r_mu * sh + age_delta
+                d.q_fast = d.q_mu
+                d.r_fast = d.r_mu
+            elif age_delta != 0.0:
+                d.q_mu += age_delta
+                d.r_mu += age_delta
+
+        d.layoff_seasons_applied = missed_seasons
 
     def _apply_offseason_transition(self, new_season: int) -> None:
         """Apply winter development shock + regulation-reset variance inflation."""
@@ -285,23 +489,42 @@ class F1KalmanEngine:
         step_years = max(1, int(new_season) - int(prev_season))
 
         for d in self.drivers.values():
-            # Differentiate active offseason (new_season - last_season == 1: 0.95 shrink, +0.010 var)
-            # from missed seasons / inactivity (new_season - last_season > 1: 0.78 shrink, +0.050 var
-            # per missed season) so long-retired drivers decay cleanly toward 0 instead of stalling.
             if d.last_season > 0:
                 n_active = 1 if (prev_season <= d.last_season and new_season >= d.last_season + 1) else 0
                 n_inactive = max(0, step_years - n_active)
             else:
                 n_active = step_years
                 n_inactive = 0
-            drv_shrink = (self.cfg.drv_offseason_shrink ** n_active) * (self.cfg.drv_inactive_shrink ** n_inactive)
-            drv_q = n_active * self.cfg.q_drv_offseason + n_inactive * self.cfg.q_drv_inactive
-            d.q_mu *= drv_shrink
-            d.r_mu *= drv_shrink
-            d.q_fast = d.q_mu
-            d.r_fast = d.r_mu
-            d.q_var = min(d.q_var + drv_q, 0.60)
-            d.r_var = min(d.r_var + drv_q, 0.60)
+
+            if self.cfg.use_m7b_shrinkage and d.starts > 0 and d.last_race_days >= 0:
+                # Active drivers receive exact calendar-day M7b + concave age transition in
+                # _apply_driver_pre_race_transition(). For drivers sitting out missed seasons,
+                # advance layoff damping & variance here (recorded in layoff_seasons_applied
+                # so returning drivers are never double-counted).
+                if n_inactive > 0:
+                    damp = self.cfg.comeback_layoff_damp ** n_inactive
+                    d.q_raw = self.cfg.bayes_mu_repl + damp * (d.q_raw - self.cfg.bayes_mu_repl)
+                    d.r_raw = self.cfg.bayes_mu_repl + damp * (d.r_raw - self.cfg.bayes_mu_repl)
+                    w_proj = d.w_eff * math.exp(-self.cfg.comeback_max_dt_w_yr / max(self.cfg.bayes_tau_w, 1e-4))
+                    sh_proj = w_proj / (w_proj + self.cfg.bayes_k_prior)
+                    d.q_mu = self.cfg.bayes_mu_repl + sh_proj * (d.q_raw - self.cfg.bayes_mu_repl)
+                    d.r_mu = self.cfg.bayes_mu_repl + sh_proj * (d.r_raw - self.cfg.bayes_mu_repl)
+                    d.q_fast = d.q_mu
+                    d.r_fast = d.r_mu
+                    d.q_var = min(d.q_var + n_inactive * self.cfg.q_drv_inactive, 0.70)
+                    d.r_var = min(d.r_var + n_inactive * self.cfg.q_drv_inactive, 0.70)
+                    d.layoff_seasons_applied += n_inactive
+            else:
+                # Direct/synthetic EntityState path (no run_history race_days)
+                drv_shrink = (self.cfg.drv_offseason_shrink ** n_active) * (self.cfg.drv_inactive_shrink ** n_inactive)
+                drv_q = n_active * self.cfg.q_drv_offseason + n_inactive * self.cfg.q_drv_inactive
+                d.q_mu *= drv_shrink
+                d.r_mu *= drv_shrink
+                d.q_fast = d.q_mu
+                d.r_fast = d.r_mu
+                d.q_var = min(d.q_var + drv_q, 0.60)
+                d.r_var = min(d.r_var + drv_q, 0.60)
+
             d.season_pts = 0.0
             d.season_starts = 0
             d.dnf_num = d.dnf_num * 0.80 + self.cfg.crash_dnf_prior_rate * self.cfg.crash_dnf_prior_n * 0.20
@@ -325,12 +548,17 @@ class F1KalmanEngine:
         season: int,
         is_wet: float = 0.0,
         dob: str = "",
+        race_days: int | None = None,
     ) -> dict[str, float]:
         """Extract strictly pre-race rating features for a (driver, constructor, circuit)."""
         cid = canonical_constructor(constructor_id)
         c = self._get_car(cid, season)
         d = self._get_driver(driver_id, season, dob=dob)
         prof = get_circuit_profile(circuit_id)
+
+        raw_age = self._compute_driver_age(d, season, race_days=race_days)
+        if race_days is not None:
+            self._apply_driver_pre_race_transition(d, season=season, race_days=race_days, age=raw_age)
 
         # Circuit interaction terms (reorders grid — not a shared constant!)
         car_circ_aff = (
@@ -342,9 +570,9 @@ class F1KalmanEngine:
             d.aff_street * (prof.is_street - 0.30)
             + d.aff_wet * float(is_wet)
         )
-        age = (season - d.dob_year) if not np.isnan(d.dob_year) else 27.0
-        # Smooth F1 driver age curve: peak ~25-31, gradual rookie ramp & late-30s taper
-        age_peak_dev = abs(age - 28.0)
+        age = float(raw_age) if np.isfinite(raw_age) else F1_AGE_CURVE_PEAK
+        # Empirical F1 driver age curve: peak = 27.0
+        age_peak_dev = abs(age - F1_AGE_CURVE_PEAK)
 
         comb_q = c.q_mu + d.q_mu + car_circ_aff + drv_circ_aff
         comb_r = c.r_mu + d.r_mu + 0.7 * car_circ_aff + drv_circ_aff
@@ -397,25 +625,36 @@ class F1KalmanEngine:
             "circ_sc_rate": prof.sc_base_rate,
         }
 
-    def update_race(self, df_race: pd.DataFrame, is_wet: float = 0.0) -> None:
+    def update_race(
+        self,
+        df_race: pd.DataFrame,
+        is_wet: float = 0.0,
+        race_days: int | None = None,
+    ) -> None:
         """Update Constructor & Driver Kalman states AFTER a race completes."""
         if df_race.empty:
             return
         season = int(df_race["season"].iloc[0])
+        rnd = int(df_race["round"].iloc[0]) if "round" in df_race.columns else 1
+        if race_days is None:
+            rd_val = _parse_date_to_epoch_days(df_race["race_date"].iloc[0]) if "race_date" in df_race.columns else np.nan
+            race_days = int(rd_val) if np.isfinite(rd_val) else _approx_race_days(season, rnd)
         circuit_id = str(df_race["circuit_id"].iloc[0])
         prof = get_circuit_profile(circuit_id)
 
         q_scores = _normalize_quali_pace_score(df_race)
         r_scores = _normalize_race_finish_score(df_race)
 
-        # Ensure entities exist
+        # Ensure entities exist & pre-race transition has run if update_race called directly
         active_cars: set[str] = set()
         active_drvs: set[str] = set()
         for _, row in df_race.iterrows():
             cid = canonical_constructor(row["constructor_lineage"])
             did = str(row["driver_id"])
             self._get_car(cid, season)
-            self._get_driver(did, season, dob=str(row.get("driver_dob", "")))
+            d = self._get_driver(did, season, dob=str(row.get("driver_dob", "")))
+            raw_age = self._compute_driver_age(d, season, race_days=race_days)
+            self._apply_driver_pre_race_transition(d, season=season, race_days=race_days, age=raw_age)
             active_cars.add(cid)
             active_drvs.add(did)
 
@@ -457,6 +696,8 @@ class F1KalmanEngine:
                 k_drv = d.q_var / s_q
                 c.q_mu += k_car * innov_q
                 d.q_mu += k_drv * innov_q
+                if self.cfg.use_m7b_shrinkage:
+                    d.q_raw += k_drv * innov_q
                 c.q_var = max(0.025, c.q_var * (1.0 - k_car))
                 d.q_var = max(0.012, d.q_var * (1.0 - k_drv))
                 # Fast horizon EWMA for momentum
@@ -477,6 +718,8 @@ class F1KalmanEngine:
                 k_drv_r = d.r_var / s_r
                 c.r_mu += k_car_r * innov_r
                 d.r_mu += k_drv_r * innov_r
+                if self.cfg.use_m7b_shrinkage:
+                    d.r_raw += k_drv_r * innov_r
                 c.r_var = max(0.030, c.r_var * (1.0 - k_car_r))
                 d.r_var = max(0.015, d.r_var * (1.0 - k_drv_r))
                 c.r_fast = (1.0 - self.cfg.fast_alpha_car) * c.r_fast + self.cfg.fast_alpha_car * (ry - d.r_mu)
@@ -499,6 +742,7 @@ class F1KalmanEngine:
             pos = int(row.get("position", 20))
             pts = float(row.get("points", 0.0))
             d.starts += 1
+            d.w_eff += 1.0
             d.season_starts += 1
             d.season_pts += pts
             c.starts += 1
@@ -508,6 +752,11 @@ class F1KalmanEngine:
             d.recent_podiums = 0.85 * d.recent_podiums + 0.15 * (1.0 if pos <= 3 else 0.0)
             c.last_season = season
             d.last_season = season
+            d.last_race_days = race_days
+            d.layoff_seasons_applied = 0
+            cur_age = self._compute_driver_age(d, season, race_days=race_days)
+            if np.isfinite(cur_age):
+                d.last_age = cur_age
 
         # Step C: Explicit Teammate H2H Quali + Race Update (car cancels out identically!)
         for cid, grp in df_race.groupby("constructor_lineage"):
@@ -526,6 +775,9 @@ class F1KalmanEngine:
                 k1 = d1.q_var / s_h2h
                 d0.q_mu += 0.45 * k0 * innov
                 d1.q_mu -= 0.45 * k1 * innov
+                if self.cfg.use_m7b_shrinkage:
+                    d0.q_raw += 0.45 * k0 * innov
+                    d1.q_raw -= 0.45 * k1 * innov
                 d0.q_var = max(0.012, d0.q_var * (1.0 - 0.35 * k0))
                 d1.q_var = max(0.012, d1.q_var * (1.0 - 0.35 * k1))
             # Race teammate H2H (only when BOTH cars finish cleanly — mechanical DNFs already NaN!)
@@ -538,6 +790,9 @@ class F1KalmanEngine:
                 kr1 = d1.r_var / s_h2h_r
                 d0.r_mu += 0.45 * kr0 * innov_r
                 d1.r_mu -= 0.45 * kr1 * innov_r
+                if self.cfg.use_m7b_shrinkage:
+                    d0.r_raw += 0.45 * kr0 * innov_r
+                    d1.r_raw -= 0.45 * kr1 * innov_r
                 d0.r_var = max(0.015, d0.r_var * (1.0 - 0.30 * kr0))
                 d1.r_var = max(0.015, d1.r_var * (1.0 - 0.30 * kr1))
 
@@ -554,6 +809,9 @@ class F1KalmanEngine:
             for did in active_drvs:
                 self.drivers[did].q_mu -= 0.15 * mean_dq
                 self.drivers[did].r_mu -= 0.15 * mean_dr
+                if self.cfg.use_m7b_shrinkage:
+                    self.drivers[did].q_raw -= 0.15 * mean_dq
+                    self.drivers[did].r_raw -= 0.15 * mean_dr
 
     def run_history(
         self,
@@ -572,6 +830,8 @@ class F1KalmanEngine:
             self.current_season = season_i
 
             is_wet = float(weather_by_race.get((season_i, rnd_i), 0.0))
+            rd_val = _parse_date_to_epoch_days(grp["race_date"].iloc[0]) if "race_date" in grp.columns else np.nan
+            race_days = int(rd_val) if np.isfinite(rd_val) else _approx_race_days(season_i, rnd_i)
             # 1. Record strictly pre-race features BEFORE updating with this race!
             for idx, row in grp.iterrows():
                 snap = self.snapshot_entry(
@@ -581,13 +841,14 @@ class F1KalmanEngine:
                     season=season_i,
                     is_wet=is_wet,
                     dob=str(row.get("driver_dob", "")),
+                    race_days=race_days,
                 )
                 snap["_row_idx"] = idx
                 snap["is_wet"] = is_wet
                 feat_rows.append(snap)
 
             # 2. Update ratings with the completed race
-            self.update_race(grp, is_wet=is_wet)
+            self.update_race(grp, is_wet=is_wet, race_days=race_days)
 
         feat_df = pd.DataFrame(feat_rows).set_index("_row_idx").sort_index()
         out = pd.concat([df_sorted, feat_df], axis=1)

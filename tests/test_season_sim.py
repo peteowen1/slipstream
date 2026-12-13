@@ -77,9 +77,9 @@ def test_season_sim_retired_59yo_comeback_vs_active_veterans():
     cal = pd.DataFrame([{"round": r, "circuit_id": "silverstone", "date": f"2027-05-{r:02d}", "has_sprint": 0} for r in range(1, 13)])
     res = simulate_season_championships(eng, lineup, cal, cfg=SeasonSimConfig(n_sims=1500, seed=7), apply_offseason=True, season=2027)
     d = res["drivers"].set_index("driver_id")
-    # Active 46yo Alonso stays sensible (~0.10*0.95 - 0.025 = +0.070)
-    assert 0.05 < d.loc["alonso", "driver_rating"] < 0.09
-    # 10-yr and 20-yr retired 59-year-old comebacks decline realistically into negative backmarker territory
-    assert d.loc["comeback_10", "driver_rating"] < -0.20
-    assert d.loc["comeback_20", "driver_rating"] < -0.45
+    # Active 46yo Alonso reflects empirical post-38 concave decline (~0.10*0.95 - 0.106 = -0.011)
+    assert -0.05 < d.loc["alonso", "driver_rating"] < 0.03
+    # 10-yr and 20-yr retired 59-year-old comebacks decline realistically into deep negative backmarker territory
+    assert d.loc["comeback_10", "driver_rating"] < -0.80
+    assert d.loc["comeback_20", "driver_rating"] < -1.20
     assert d.loc["norris", "p_wdc"] > d.loc["alonso", "p_wdc"] > d.loc["comeback_20", "p_wdc"]

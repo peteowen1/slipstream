@@ -48,15 +48,13 @@ class SeasonSimConfig:
     car_reversion: float = 0.863
     drv_reversion: float = 0.95
     # Missed-season inactivity reversion & variance inflation (consistent with F1KalmanEngine)
-    drv_inactive_reversion: float = 0.78
+    drv_inactive_reversion: float = 0.88
     drv_inactive_var_boost: float = 0.050
     # Cap symmetric season-level upside SD for non-rookie returning veterans so high
-    # epistemic uncertainty (q_var -> 0.60) cannot buy spurious WDC win probability.
+    # epistemic uncertainty (q_var -> 0.70) cannot buy spurious WDC win probability.
     drv_veteran_sim_sd_cap: float = 0.26
-    # Gentle empirical post-38 age drift on veteran/comeback projections
-    veteran_age_onset: float = 38.0
-    veteran_age_drift_per_yr: float = -0.025
-    veteran_age_max_penalty: float = -0.80
+    # Empirical within-driver FE concave age curve cap (peak=27.0, post-38 -0.102/yr)
+    veteran_age_max_penalty: float = -1.50
     seed: int = 2027
 
 
@@ -162,8 +160,6 @@ def simulate_season_championships(
                 age_drift = veteran_age_drift(
                     age_now=age_now,
                     age_ref=age_ref,
-                    onset_age=cfg.veteran_age_onset,
-                    drift_per_yr=cfg.veteran_age_drift_per_yr,
                     max_penalty=cfg.veteran_age_max_penalty,
                 )
             drv_base[di] = raw_mu * rev + age_drift
@@ -177,8 +173,6 @@ def simulate_season_championships(
                 age_drift = veteran_age_drift(
                     age_now=float(target_season) - float(row_dob_yr),
                     age_ref=None,
-                    onset_age=cfg.veteran_age_onset,
-                    drift_per_yr=cfg.veteran_age_drift_per_yr,
                     max_penalty=cfg.veteran_age_max_penalty,
                 )
             drv_base[di] = -0.20 + age_drift
