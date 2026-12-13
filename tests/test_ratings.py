@@ -77,3 +77,37 @@ def test_constructor_lineage_and_dnf_classification():
     assert classify_dnf_status("Hydraulics") == (1, 1)
     assert classify_dnf_status("Collision") == (1, 0)
     assert classify_dnf_status("Finished") == (0, 0)
+
+
+def test_offseason_differentiates_active_vs_missed_seasons():
+    from slipstream.ratings import EntityState, veteran_age_drift
+
+    eng = F1KalmanEngine()
+    eng.current_season = 2006
+    eng.drivers = {
+        "active_drv": EntityState(q_mu=0.60, q_var=0.05, r_mu=0.60, r_var=0.05, last_season=2006, dob_year=1982.0),
+        "retired_drv": EntityState(q_mu=0.60, q_var=0.05, r_mu=0.60, r_var=0.05, last_season=2006, dob_year=1968.0),
+    }
+    # Step 2006 -> 2007: both raced in 2006 -> active offseason (0.95 shrink, +0.010 var)
+    eng._apply_offseason_transition(2007)
+    eng.current_season = 2007
+    assert np.isclose(eng.drivers["active_drv"].q_mu, 0.60 * 0.95)
+    assert np.isclose(eng.drivers["active_drv"].q_var, 0.06)
+    # Mark active_drv as racing every year 2007..2025 while retired_drv never races again
+    for yr in range(2008, 2027):
+        eng.drivers["active_drv"].last_season = yr - 1
+        eng._apply_offseason_transition(yr)
+        eng.current_season = yr
+
+    # Retired driver missed 19 seasons (2008..2026): 0.60 * 0.95 * 0.78^19 < 0.01 and var hits 0.60 cap
+    assert eng.drivers["retired_drv"].q_mu < 0.01
+    assert eng.drivers["retired_drv"].r_mu < 0.01
+    assert np.isclose(eng.drivers["retired_drv"].q_var, 0.60)
+    # Active driver retained 0.95^20 (not crushed by 0.78^19) and much tighter variance
+    assert eng.drivers["active_drv"].q_mu > 0.20
+    assert eng.drivers["active_drv"].q_var < 0.30
+
+    # Post-38 veteran age drift: gentle 1-yr drift for active 46yo, strong decline for 59yo 20yr comeback
+    assert veteran_age_drift(age_now=30.0, age_ref=29.0) == 0.0
+    assert np.isclose(veteran_age_drift(age_now=46.0, age_ref=45.0), -0.025)
+    assert np.isclose(veteran_age_drift(age_now=59.0, age_ref=39.0), -0.50)

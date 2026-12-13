@@ -51,3 +51,35 @@ def test_season_sim_wdc_wcc_coherence_and_correlation():
     v_p = drv.loc[drv["driver_id"] == "verstappen", "p_wdc"].iloc[0]
     h_p = drv.loc[drv["driver_id"] == "hadjar", "p_wdc"].iloc[0]
     assert v_p > h_p * 3.0
+
+
+def test_season_sim_retired_59yo_comeback_vs_active_veterans():
+    eng = F1KalmanEngine()
+    eng.current_season = 2026
+    eng.cars = {
+        "mclaren": EntityState(q_mu=0.60, q_var=0.05, r_mu=0.60, r_var=0.05, last_season=2026, dnf_num=1.0, dnf_den=20.0),
+        "ferrari": EntityState(q_mu=0.60, q_var=0.05, r_mu=0.60, r_var=0.05, last_season=2026, dnf_num=1.0, dnf_den=20.0),
+    }
+    # Active prime (Norris), active 46yo veteran (Alonso), 10-yr retired 59yo, and 20-yr retired 59yo
+    # (simulating states already decayed in engine after 10 and 20 missed seasons, plus 2027 projection)
+    eng.drivers = {
+        "norris":      EntityState(q_mu=0.45, q_var=0.02, r_mu=0.45, r_var=0.02, starts=170, last_season=2026, dob_year=1999.0, dnf_num=1.0, dnf_den=20.0),
+        "alonso":      EntityState(q_mu=0.10, q_var=0.02, r_mu=0.10, r_var=0.02, starts=345, last_season=2026, dob_year=1981.0, dnf_num=1.0, dnf_den=20.0),
+        "comeback_10": EntityState(q_mu=0.60 * 0.95 * (0.78 ** 9), q_var=0.50, r_mu=0.60 * 0.95 * (0.78 ** 9), r_var=0.50, starts=200, last_season=2016, dob_year=1968.0, dnf_num=1.0, dnf_den=20.0),
+        "comeback_20": EntityState(q_mu=0.60 * 0.95 * (0.78 ** 19), q_var=0.60, r_mu=0.60 * 0.95 * (0.78 ** 19), r_var=0.60, starts=200, last_season=2006, dob_year=1968.0, dnf_num=1.0, dnf_den=20.0),
+    }
+    lineup = pd.DataFrame([
+        {"driver_id": "norris",      "driver_name": "Lando Norris",    "driver_code": "NOR", "constructor_lineage": "mclaren", "constructor_name": "McLaren"},
+        {"driver_id": "alonso",      "driver_name": "Fernando Alonso", "driver_code": "ALO", "constructor_lineage": "mclaren", "constructor_name": "McLaren"},
+        {"driver_id": "comeback_10", "driver_name": "Veteran 10y",     "driver_code": "V10", "constructor_lineage": "ferrari", "constructor_name": "Ferrari"},
+        {"driver_id": "comeback_20", "driver_name": "Veteran 20y",     "driver_code": "V20", "constructor_lineage": "ferrari", "constructor_name": "Ferrari"},
+    ])
+    cal = pd.DataFrame([{"round": r, "circuit_id": "silverstone", "date": f"2027-05-{r:02d}", "has_sprint": 0} for r in range(1, 13)])
+    res = simulate_season_championships(eng, lineup, cal, cfg=SeasonSimConfig(n_sims=1500, seed=7), apply_offseason=True, season=2027)
+    d = res["drivers"].set_index("driver_id")
+    # Active 46yo Alonso stays sensible (~0.10*0.95 - 0.025 = +0.070)
+    assert 0.05 < d.loc["alonso", "driver_rating"] < 0.09
+    # 10-yr and 20-yr retired 59-year-old comebacks decline realistically into negative backmarker territory
+    assert d.loc["comeback_10", "driver_rating"] < -0.20
+    assert d.loc["comeback_20", "driver_rating"] < -0.45
+    assert d.loc["norris", "p_wdc"] > d.loc["alonso", "p_wdc"] > d.loc["comeback_20", "p_wdc"]

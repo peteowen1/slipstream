@@ -26,6 +26,7 @@ from .circuits import canonical_constructor
 from .features import build_feature_table
 from .ingest_markets import fetch_kalshi_f1_markets
 from .paths import MARKETS, PROCESSED, RAW, ensure_dirs
+from .ratings import veteran_age_drift
 from .season_sim import SeasonSimConfig, simulate_season_championships
 
 SB_F1_COMP_URL = "https://www.sportsbet.com.au/apigw/sportsbook-sports/Sportsbook/Sports/Competitions/1810/Events?displayType=default"
@@ -149,6 +150,7 @@ def generate_live_2027_forecasts(
         calendar_df=cal_df,
         cfg=SeasonSimConfig(n_sims=n_sims, seed=2027),
         apply_offseason=True,
+        season=2027,
     )
     drv_df = sim["drivers"]
     con_df = sim["constructors"]
@@ -318,7 +320,15 @@ def generate_power_rankings_json(
         cst = engine.cars.get(cid)
         if dst is None:
             continue
-        drv_skill = 0.45 * dst.q_mu + 0.55 * dst.r_mu
+        raw_drv_skill = 0.45 * dst.q_mu + 0.55 * dst.r_mu
+        age_now = (float(latest_season) - float(dst.dob_year)) if np.isfinite(dst.dob_year) else None
+        age_ref = (float(dst.last_season) - float(dst.dob_year)) if (np.isfinite(dst.dob_year) and dst.last_season > 0) else None
+        age_drift = (
+            veteran_age_drift(age_now=age_now, age_ref=age_ref)
+            if age_now is not None
+            else 0.0
+        )
+        drv_skill = raw_drv_skill + age_drift
         car_skill = (0.45 * cst.q_mu + 0.55 * cst.r_mu) if cst is not None else 0.0
         drivers_out.append({
             "driver_id": did,
@@ -335,6 +345,8 @@ def generate_power_rankings_json(
             "crash_dnf_rate": round(float(dst.dnf_num / max(dst.dnf_den, 1.0)), 4),
             "aff_street": round(float(dst.aff_street), 4),
             "aff_wet": round(float(dst.aff_wet), 4),
+            "age": round(float(age_now), 1) if age_now is not None else None,
+            "age_drift": round(float(age_drift), 4),
             "starts": int(dst.starts),
         })
     drivers_out.sort(key=lambda x: -x["driver_skill"])
