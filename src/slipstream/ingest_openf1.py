@@ -567,7 +567,7 @@ def ingest_openf1(
 
     fp_df = pd.DataFrame(fp_rows)
     wx_df = pd.DataFrame(wx_rows)
-    fp_df.to_parquet(out_fp, index=False)
-    wx_df.to_parquet(out_wx, index=False)
+    fp_df.to_parquet(out_fp, index=False, compression="snappy")
+    wx_df.to_parquet(out_wx, index=False, compression="snappy")
     print(f"[openf1] Saved practice={len(fp_df)} rows, weather={len(wx_df)} sessions", flush=True)
     return {"practice": fp_df, "weather": wx_df}

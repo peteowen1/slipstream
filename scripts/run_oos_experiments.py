@@ -26,6 +26,7 @@ from slipstream.benchmark import (
     _binary_logloss,
     _match_selection_to_driver,
     _paired_bootstrap_p,
+    load_all_markets,
     walk_forward_predict,
 )
 from slipstream.features import STAGE_FEATURES, _align_openf1_to_races
@@ -116,22 +117,6 @@ def _bootstrap_ci_and_p(diff: np.ndarray, n_boot: int = 2000, seed: int = 42) ->
     obs = float(diff.mean())
     p1 = float((means >= 0).mean()) if obs < 0 else float((means <= 0).mean())
     return (ci_lo, ci_hi, min(1.0, 2.0 * p1))
-
-
-def load_all_markets() -> pd.DataFrame:
-    parts = []
-    for fn in (
-        "polymarket_f1_history.parquet",
-        "kalshi_f1_history.parquet",
-        "polymarket_f1_h2h.parquet",
-        "kalshi_f1_derivatives.parquet",
-    ):
-        p = MARKETS / fn
-        if p.exists():
-            d = pd.read_parquet(p)
-            if not d.empty:
-                parts.append(d)
-    return pd.concat(parts, ignore_index=True)
 
 
 def score_runner_market(

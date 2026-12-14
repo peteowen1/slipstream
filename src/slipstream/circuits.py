@@ -86,6 +86,7 @@ CIRCUIT_ID_ALIASES: dict[str, str] = {
     "sakhir": "bahrain",
     "jeddah-corniche": "jeddah",
     "paul-ricard": "ricard",
+    "sirius": "sochi",
     "hockenheim": "hockenheimring",
     "nurburgring": "nurburgring",
     "yeongam": "yeongam",

@@ -252,13 +252,13 @@ def ingest_f1db(
     sq_pole_t = sq_out.groupby(["season", "round"])["best_sq_sec"].transform("min")
     sq_out["sq_gap_pct"] = ((sq_out["best_sq_sec"] - sq_pole_t) / sq_pole_t * 100.0).clip(0.0, 8.0)
 
-    races_out.to_parquet(out_races, index=False)
-    res_out.to_parquet(out_results, index=False)
-    quali_out.to_parquet(out_quali, index=False)
-    fp_out.to_parquet(out_fp, index=False)
-    sprint_out.to_parquet(out_sprints, index=False)
-    sq_out.to_parquet(out_sq, index=False)
-    grid_out.to_parquet(out_grid, index=False)
+    races_out.to_parquet(out_races, index=False, compression="snappy")
+    res_out.to_parquet(out_results, index=False, compression="snappy")
+    quali_out.to_parquet(out_quali, index=False, compression="snappy")
+    fp_out.to_parquet(out_fp, index=False, compression="snappy")
+    sprint_out.to_parquet(out_sprints, index=False, compression="snappy")
+    sq_out.to_parquet(out_sq, index=False, compression="snappy")
+    grid_out.to_parquet(out_grid, index=False, compression="snappy")
 
     print(
         f"[f1db] Saved {start_year}-{end_year}: races={len(races_out)}, results={len(res_out)}, "

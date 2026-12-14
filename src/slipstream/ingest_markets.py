@@ -311,7 +311,7 @@ def ingest_polymarket_f1(
             # For race_winner/pole/race_constructor sum=1; for podium sum=3
             target_sum = np.where(df["market_type"] == "podium", 3.0, 1.0)
             df[f"{col}_fair"] = np.where(grp_sum > 0.5, df[col] * target_sum / grp_sum, np.nan)
-    df.to_parquet(out_path, index=False)
+    df.to_parquet(out_path, index=False, compression="snappy")
     print(f"[polymarket] Saved {len(df)} runner-market rows -> {out_path}", flush=True)
     return df
 
@@ -365,7 +365,7 @@ def fetch_kalshi_f1_markets(
     df = pd.DataFrame(rows)
     if save:
         out_path = MARKETS / "kalshi_f1_markets.parquet"
-        df.to_parquet(out_path, index=False)
+        df.to_parquet(out_path, index=False, compression="snappy")
         print(f"[kalshi] Saved {len(df)} F1 markets across {df['series'].nunique() if not df.empty else 0} series", flush=True)
     return df
 
@@ -509,7 +509,7 @@ def fetch_kalshi_f1_candlesticks(races_df: pd.DataFrame, force: bool = False, ma
             df[f"{col}_overround"] = grp_sum
             target_sum = np.where(df["market_type"] == "podium", 3.0, 1.0)
             df[f"{col}_fair"] = np.where(grp_sum > 0.5, df[col] * target_sum / grp_sum, np.nan)
-    df.to_parquet(out_path, index=False)
+    df.to_parquet(out_path, index=False, compression="snappy")
     print(f"[kalshi] Saved {len(df)} historical F1 candlestick rows -> {out_path}", flush=True)
     return df
 
@@ -697,7 +697,7 @@ def ingest_polymarket_h2h(
                 print(f"[polymarket-h2h] CLOB progress {i}/{len(futs)} ({len(rows)} rows)", flush=True)
 
     df = pd.DataFrame(rows)
-    df.to_parquet(out_path, index=False)
+    df.to_parquet(out_path, index=False, compression="snappy")
     print(f"[polymarket-h2h] Saved {len(df)} driver H2H rows -> {out_path}", flush=True)
     return df
 
@@ -864,6 +864,6 @@ def fetch_kalshi_f1_derivatives(
             grp_sum = df.groupby(["event_slug", "market_type"])[col].transform("sum")
             df[f"{col}_overround"] = grp_sum
             df[f"{col}_fair"] = np.where(grp_sum > 0.5, df[col] * target_sum / grp_sum, np.nan)
-    df.to_parquet(out_path, index=False)
+    df.to_parquet(out_path, index=False, compression="snappy")
     print(f"[kalshi-derivs] Saved {len(df)} derivative rows ({df['market_type'].value_counts().to_dict() if not df.empty else {}}) -> {out_path}", flush=True)
     return df

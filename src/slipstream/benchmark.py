@@ -38,6 +38,23 @@ from .models import ConditionalLogitRaceModel, ResidualXGBRaceModel, simulate_ra
 from .paths import MARKETS
 
 
+def load_all_markets() -> pd.DataFrame:
+    """Load and concatenate all archived Polymarket & Kalshi historical F1 market parquets."""
+    parts = []
+    for fn in (
+        "polymarket_f1_history.parquet",
+        "kalshi_f1_history.parquet",
+        "polymarket_f1_h2h.parquet",
+        "kalshi_f1_derivatives.parquet",
+    ):
+        p = MARKETS / fn
+        if p.exists():
+            d = pd.read_parquet(p)
+            if not d.empty:
+                parts.append(d)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def _norm_name(s: str) -> str:
     s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode("ascii")
     s = re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
@@ -134,12 +151,24 @@ def walk_forward_predict(
     target_col = "y_pole" if target == "pole" else "y_win"
 
     df = feat_df.sort_values(["season", "round", "driver_id"]).reset_index(drop=True)
-    eval_races = (
-        df[df["season"].isin(eval_seasons)][["season", "round"]]
-        .drop_duplicates()
-        .sort_values(["season", "round"])
-        .to_records(index=False)
-    )
+    seasons_arr = df["season"].to_numpy(dtype=np.int64)
+    rounds_arr = df["round"].to_numpy(dtype=np.int64)
+    race_keys = seasons_arr * 1000 + rounds_arr
+    change_idx = np.flatnonzero(race_keys[1:] != race_keys[:-1]) + 1
+    r_starts = np.concatenate(([0], change_idx))
+    r_ends = np.concatenate((change_idx, [len(df)]))
+    race_slice_map: dict[tuple[int, int], tuple[int, int]] = {
+        (int(seasons_arr[s_i]), int(rounds_arr[s_i])): (int(s_i), int(e_i))
+        for s_i, e_i in zip(r_starts, r_ends)
+    }
+
+    eval_set = set(int(s) for s in eval_seasons)
+    eval_races = [
+        (int(seasons_arr[s_i]), int(rounds_arr[s_i]))
+        for s_i in r_starts
+        if int(seasons_arr[s_i]) in eval_set
+    ]
+    start_2010_idx = int(np.searchsorted(seasons_arr, 2010, side="left"))
 
     preds_parts: list[pd.DataFrame] = []
     h2h_by_race: dict[tuple[int, int], pd.DataFrame] = {}
@@ -148,12 +177,11 @@ def walk_forward_predict(
     cached_oof_tau: float | None = None
     last_oof_season: int | None = None
 
-    for idx_r, (s, r) in enumerate(eval_races):
-        s_i, r_i = int(s), int(r)
+    for idx_r, (s_i, r_i) in enumerate(eval_races):
+        r_start, r_end = race_slice_map[(s_i, r_i)]
         if cl_model is None or (idx_r % retrain_every_rounds == 0):
-            train_mask = (df["season"] < s_i) | ((df["season"] == s_i) & (df["round"] < r_i))
-            # Skip first 2 burn-in seasons (2008-2009) once we have >= 4 seasons
-            train_df = df[train_mask & (df["season"] >= 2010)].copy()
+            # df is sorted by (season, round), so strictly earlier races are [:r_start]
+            train_df = df.iloc[start_2010_idx:r_start]
             cl_model = ConditionalLogitRaceModel(
                 feature_cols=fcols,
                 l2_reg=l2_reg,
@@ -161,7 +189,8 @@ def walk_forward_predict(
             ).fit(train_df, rank_col=rank_col, target_col=target_col)
             if oof_temp:
                 if last_oof_season != s_i or cached_oof_tau is None:
-                    tr_prev = df[(df["season"] >= 2010) & (df["season"] < s_i)].copy()
+                    s_start = int(np.searchsorted(seasons_arr, s_i, side="left"))
+                    tr_prev = df.iloc[start_2010_idx:s_start]
                     cached_oof_tau = cl_model.calibrate_temperature_oof(
                         tr_prev, rank_col=rank_col, target_col=target_col, n_cal_seasons=4
                     )
@@ -177,7 +206,7 @@ def walk_forward_predict(
             else:
                 res_model = None
 
-        race_df = df[(df["season"] == s_i) & (df["round"] == r_i)].copy()
+        race_df = df.iloc[r_start:r_end].copy()
         u_cl = cl_model.predict_utility(race_df)
         p_cl = cl_model.predict_proba(race_df)
         if res_model is not None:
@@ -242,19 +271,30 @@ def _paired_bootstrap_p(diff: np.ndarray, n_boot: int = 2000, seed: int = 42) ->
 
 def _compute_concordance(pred_df: pd.DataFrame, score_col: str, rank_col: str = "position") -> float:
     """Pairwise concordance across all races (higher = better ordering, per citiusverse)."""
+    if pred_df.empty:
+        return 0.0
+    seasons = pred_df["season"].to_numpy(dtype=np.int64)
+    rounds = pred_df["round"].to_numpy(dtype=np.int64)
+    scores = pred_df[score_col].to_numpy(dtype=np.float64)
+    ranks = pred_df[rank_col].to_numpy(dtype=np.float64)
+    keys = seasons * 1000 + rounds
+    order = np.argsort(keys, kind="mergesort")
+    keys_s = keys[order]
+    scores_s = scores[order]
+    ranks_s = ranks[order]
+    change = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [len(keys_s)]))
+
     conc = 0
     total = 0
-    for _, g in pred_df.groupby(["season", "round"]):
-        s = g[score_col].to_numpy()
-        r = g[rank_col].to_numpy()
-        n = len(s)
-        for i in range(n):
-            for j in range(i + 1, n):
-                if r[i] == r[j]:
-                    continue
-                total += 1
-                if (r[i] < r[j] and s[i] > s[j]) or (r[i] > r[j] and s[i] < s[j]):
-                    conc += 1
+    for s_i, e_i in zip(starts, ends):
+        s = scores_s[s_i:e_i]
+        r = ranks_s[s_i:e_i]
+        # Each unordered distinct-rank pair (i, j) has exactly one ordered pair with r[i] < r[j]
+        r_lt = r[:, None] < r[None, :]
+        total += int(r_lt.sum())
+        conc += int((r_lt & (s[:, None] > s[None, :])).sum())
     return conc / max(total, 1)
 
 
