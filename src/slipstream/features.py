@@ -199,6 +199,50 @@ def compute_fp2_longrun_deg_z(
     return agg[agg["fp_lr_deg_z"].notna()].reset_index(drop=True)
 
 
+def _compute_session_top_k_z10(
+    sub_df: pd.DataFrame,
+    gap_col: str,
+    prefix: str,
+) -> pd.DataFrame:
+    """Compute top-3 gap & top-10 IQR-normalized z-score per (season, round) without groupby lambdas."""
+    if sub_df.empty:
+        return pd.DataFrame(columns=["season", "round", "driver_id", f"{prefix}_gap_t3", f"{prefix}_z10"])
+    sub = sub_df.sort_values(["season", "round"]).reset_index(drop=True)
+    seasons = sub["season"].to_numpy(dtype=np.int64)
+    rounds = sub["round"].to_numpy(dtype=np.int64)
+    vals = pd.to_numeric(sub[gap_col], errors="coerce").to_numpy(dtype=np.float64)
+    n = len(sub)
+    keys = seasons * 1000 + rounds
+    change = np.flatnonzero(keys[1:] != keys[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [n]))
+
+    gap_t3 = np.full(n, np.nan, dtype=np.float64)
+    z10 = np.full(n, np.nan, dtype=np.float64)
+    for s_idx, e_idx in zip(starts, ends):
+        v = vals[s_idx:e_idx]
+        valid = v[np.isfinite(v)]
+        nv = len(valid)
+        if nv == 0:
+            continue
+        sv = np.sort(valid)
+        t3 = float(np.median(sv[: min(3, nv)]))
+        m10 = float(np.median(sv[: min(10, nv)]))
+        top12 = sv[: min(12, nv)]
+        q75, q25 = np.quantile(top12, [0.75, 0.25])
+        iqr = max(float(q75 - q25) / 1.349, 0.25)
+        gap_t3[s_idx:e_idx] = np.clip(t3 - v, -3.5, 1.5)
+        z10[s_idx:e_idx] = np.clip((m10 - v) / iqr, -3.0, 3.0)
+
+    return pd.DataFrame({
+        "season": sub["season"].to_numpy(),
+        "round": sub["round"].to_numpy(),
+        "driver_id": sub["driver_id"].to_numpy(),
+        f"{prefix}_gap_t3": gap_t3,
+        f"{prefix}_z10": z10,
+    })
+
+
 def _align_openf1_to_races(
     openf1_df: pd.DataFrame, races_df: pd.DataFrame
 ) -> pd.DataFrame:
@@ -206,26 +250,41 @@ def _align_openf1_to_races(
     if openf1_df.empty or races_df.empty:
         return pd.DataFrame()
     meetings = (
-        openf1_df[["season", "meeting_key", "date_start", "circuit_short_name", "country_name"]]
+        openf1_df[["season", "meeting_key", "date_start"]]
         .drop_duplicates(subset=["season", "meeting_key"])
         .copy()
     )
-    meetings["_dt"] = pd.to_datetime(meetings["date_start"], utc=True, errors="coerce")
-    r = races_df[["season", "round", "race_date", "circuit_id", "country"]].copy()
-    r["_rdt"] = pd.to_datetime(r["race_date"], utc=True, errors="coerce")
+    m_ns = pd.to_datetime(meetings["date_start"], utc=True, errors="coerce").astype("int64").to_numpy()
+    m_valid = m_ns != np.iinfo(np.int64).min
+    m_seasons = meetings["season"].to_numpy(dtype=np.int64)
+    m_keys = meetings["meeting_key"].to_numpy(dtype=np.int64)
 
+    r_ns = pd.to_datetime(races_df["race_date"], utc=True, errors="coerce").astype("int64").to_numpy()
+    r_seasons = races_df["season"].to_numpy(dtype=np.int64)
+    r_rounds = races_df["round"].to_numpy(dtype=np.int64)
+    races_by_season: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for s in np.unique(r_seasons):
+        mk = (r_seasons == s) & (r_ns != np.iinfo(np.int64).min)
+        if mk.any():
+            races_by_season[int(s)] = (r_ns[mk], r_rounds[mk])
+
+    max_diff_ns = int(6.0 * 86400.0 * 1e9)
     map_rows = []
-    for _, m in meetings.iterrows():
-        sub = r[r["season"] == m["season"]].copy()
-        if sub.empty or pd.isna(m["_dt"]):
+    for i in range(len(meetings)):
+        if not m_valid[i]:
             continue
-        sub["_diff"] = (sub["_rdt"] - m["_dt"]).abs().dt.total_seconds() / 86400.0
-        best = sub.sort_values("_diff").iloc[0]
-        if best["_diff"] <= 6.0:
+        s_i = int(m_seasons[i])
+        r_pair = races_by_season.get(s_i)
+        if r_pair is None:
+            continue
+        r_times, r_rnds = r_pair
+        diffs = np.abs(r_times - m_ns[i])
+        best_j = int(np.argmin(diffs))
+        if diffs[best_j] <= max_diff_ns:
             map_rows.append({
-                "season": int(m["season"]),
-                "meeting_key": int(m["meeting_key"]),
-                "round": int(best["round"]),
+                "season": s_i,
+                "meeting_key": int(m_keys[i]),
+                "round": int(r_rnds[best_j]),
             })
     if not map_rows:
         return pd.DataFrame()
@@ -277,8 +336,10 @@ def build_feature_table(
     # Stage 1: Merge F1DB FP1/FP2/FP3 practice pace across ALL 2008-2026 seasons!
     # Weight FP3 (quali dress rehearsal) highest, FP2 second, FP1 lowest (green track).
     fp_f1db_path = RAW / "f1_practice_f1db.parquet"
+    fp_f1db_raw: pd.DataFrame | None = None
     if fp_f1db_path.exists():
-        fp = pd.read_parquet(fp_f1db_path)
+        fp_f1db_raw = pd.read_parquet(fp_f1db_path)
+        fp = fp_f1db_raw.copy()
         w_map = {1: 0.15, 2: 0.35, 3: 0.50}
         fp["_w"] = fp["fp_session"].map(w_map).fillna(0.25)
         med = fp.groupby(["season", "round", "fp_session"])["fp_gap_pct"].transform("median")
@@ -433,8 +494,8 @@ def build_feature_table(
     # Stage 1 Pole v1.2 features: Top-10-anchored physical FP gaps + non-mixed OpenF1 Soft Theoretical/Top2
     # sectors + strictly 2024+ Sprint Qualifying (SQ3) anchor + Bayesian uncertainty fusion!
     code_lu = df[["season", "round", "driver_id", "driver_code"]].drop_duplicates(["season", "round", "driver_id"])
-    if fp_f1db_path.exists():
-        fp_p = pd.read_parquet(fp_f1db_path).drop_duplicates(["season", "round", "fp_session", "driver_id"]).copy()
+    if fp_f1db_raw is not None:
+        fp_p = fp_f1db_raw.drop_duplicates(["season", "round", "fp_session", "driver_id"]).copy()
         fp_p = fp_p.merge(code_lu, on=["season", "round", "driver_id"], how="left")
         if not fp_aligned_all.empty and "fp_soft_theo_gap_pct" in fp_aligned_all.columns:
             sname_to_num = {"Practice 1": 1, "Practice 2": 2, "Practice 3": 3}
@@ -462,22 +523,9 @@ def build_feature_table(
             fp_p["fp_eff"] = fp_p["fp_gap_pct"]
 
         for sess_num, sname in ((1, "fp1"), (2, "fp2"), (3, "fp3")):
-            sub = fp_p[fp_p["fp_session"] == sess_num].drop_duplicates(["season", "round", "driver_id"]).copy()
-            top3 = sub.groupby(["season", "round"])["fp_eff"].transform(lambda s: s.nsmallest(min(3, len(s))).median())
-            sub[f"{sname}_gap_t3"] = (top3 - sub["fp_eff"]).clip(-3.5, 1.5)
-            med10 = sub.groupby(["season", "round"])["fp_eff"].transform(lambda s: s.nsmallest(min(10, len(s))).median())
-            iqr10 = sub.groupby(["season", "round"])["fp_eff"].transform(
-                lambda s: max(
-                    float(s.nsmallest(min(12, len(s))).quantile(0.75) - s.nsmallest(min(12, len(s))).quantile(0.25)) / 1.349,
-                    0.25,
-                )
-            )
-            sub[f"{sname}_z10"] = ((med10 - sub["fp_eff"]) / iqr10).clip(-3.0, 3.0)
-            df = df.merge(
-                sub[["season", "round", "driver_id", f"{sname}_gap_t3", f"{sname}_z10"]],
-                on=["season", "round", "driver_id"],
-                how="left",
-            )
+            sub = fp_p[fp_p["fp_session"] == sess_num].drop_duplicates(["season", "round", "driver_id"])
+            z_df = _compute_session_top_k_z10(sub, "fp_eff", sname)
+            df = df.merge(z_df, on=["season", "round", "driver_id"], how="left")
 
     # Sprint Qualifying (SQ1/SQ2/SQ3): strictly 2024+ ONLY when SQ runs Friday BEFORE Main Quali!
     sq_path = RAW / "f1_sprint_qualifying.parquet"
@@ -501,21 +549,8 @@ def build_feature_table(
                     sq["sq_eff_gap"] = sq["sq_gap_pct"]
             else:
                 sq["sq_eff_gap"] = sq["sq_gap_pct"]
-            sq_t3 = sq.groupby(["season", "round"])["sq_eff_gap"].transform(lambda s: s.nsmallest(min(3, len(s))).median())
-            sq["sq_gap_t3"] = (sq_t3 - sq["sq_eff_gap"]).clip(-3.5, 1.5)
-            med10_sq = sq.groupby(["season", "round"])["sq_eff_gap"].transform(lambda s: s.nsmallest(min(10, len(s))).median())
-            iqr10_sq = sq.groupby(["season", "round"])["sq_eff_gap"].transform(
-                lambda s: max(
-                    float(s.nsmallest(min(12, len(s))).quantile(0.75) - s.nsmallest(min(12, len(s))).quantile(0.25)) / 1.349,
-                    0.25,
-                )
-            )
-            sq["sq_z10"] = ((med10_sq - sq["sq_eff_gap"]) / iqr10_sq).clip(-3.0, 3.0)
-            df = df.merge(
-                sq[["season", "round", "driver_id", "sq_gap_t3", "sq_z10"]],
-                on=["season", "round", "driver_id"],
-                how="left",
-            )
+            sq_z_df = _compute_session_top_k_z10(sq, "sq_eff_gap", "sq")
+            df = df.merge(sq_z_df, on=["season", "round", "driver_id"], how="left")
 
     for col in ("fp1_gap_t3", "fp1_z10", "fp2_gap_t3", "fp2_z10", "fp3_gap_t3", "fp3_z10", "sq_gap_t3", "sq_z10"):
         if col not in df.columns:
@@ -603,7 +638,7 @@ def build_feature_table(
 
     if save:
         out_path = PROCESSED / "f1_features.parquet"
-        df.to_parquet(out_path, index=False)
+        df.to_parquet(out_path, index=False, compression="snappy")
         print(f"[features] Saved {len(df)} driver-race rows ({df['season'].min()}-{df['season'].max()}) -> {out_path}", flush=True)
 
     return df, engine

@@ -243,10 +243,10 @@ def ingest_jolpica_seasons(
         # Cap extreme outliers (e.g. wet/aborted banker lap > 8% off pole)
         quali_df["quali_gap_pct"] = quali_df["quali_gap_pct"].clip(lower=0.0, upper=8.0)
 
-    races_df.to_parquet(out_races, index=False)
-    res_df.to_parquet(out_results, index=False)
-    quali_df.to_parquet(out_quali, index=False)
-    sprints_df.to_parquet(out_sprints, index=False)
+    races_df.to_parquet(out_races, index=False, compression="snappy")
+    res_df.to_parquet(out_results, index=False, compression="snappy")
+    quali_df.to_parquet(out_quali, index=False, compression="snappy")
+    sprints_df.to_parquet(out_sprints, index=False, compression="snappy")
 
     print(
         f"[jolpica] Saved races={len(races_df)}, results={len(res_df)}, "

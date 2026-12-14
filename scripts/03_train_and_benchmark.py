@@ -9,26 +9,11 @@ from slipstream.benchmark import (
     _compute_concordance,
     evaluate_h2h_vs_market,
     evaluate_vs_market,
+    load_all_markets,
     walk_forward_predict,
 )
 from slipstream.features import build_feature_table
-from slipstream.paths import MARKETS, PROCESSED
-
-
-def load_all_markets() -> pd.DataFrame:
-    parts = []
-    for fn in (
-        "polymarket_f1_history.parquet",
-        "kalshi_f1_history.parquet",
-        "polymarket_f1_h2h.parquet",
-        "kalshi_f1_derivatives.parquet",
-    ):
-        p = MARKETS / fn
-        if p.exists():
-            df = pd.read_parquet(p)
-            if not df.empty:
-                parts.append(df)
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+from slipstream.paths import PROCESSED
 
 
 def main() -> None:

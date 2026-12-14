@@ -100,6 +100,7 @@ def simulate_season_championships(
     car_aff_st = np.zeros(n_cars, dtype=np.float64)
     car_dnf = np.zeros(n_cars, dtype=np.float64)
 
+    use_eb_aff = bool(getattr(engine.cfg, "use_eb_track_affinity", False))
     for ci, cid in enumerate(cars_uniq):
         if cid in engine.cars:
             st = engine.cars[cid]
@@ -107,9 +108,16 @@ def simulate_season_championships(
             raw_mu = 0.45 * st.q_mu + 0.55 * st.r_mu
             car_base[ci] = raw_mu * (cfg.car_reversion if apply_offseason else 1.0)
             car_sd[ci] = float(np.sqrt(max(0.5 * (st.q_var + st.r_var), 0.04)))
-            car_aff_df[ci] = st.aff_downforce * (0.65 if apply_offseason else 1.0)
-            car_aff_pw[ci] = st.aff_power * (0.65 if apply_offseason else 1.0)
-            car_aff_st[ci] = st.aff_street * (0.65 if apply_offseason else 1.0)
+            if use_eb_aff:
+                c_dec = engine.cfg.track_aff_car_offseason_decay if apply_offseason else 1.0
+                k_c = engine.cfg.track_aff_k_car
+                car_aff_st[ci] = (st.aff_st_xy * c_dec) / (st.aff_st_xx * c_dec + k_c)
+                car_aff_df[ci] = (st.aff_dfpw_xy * c_dec) / (st.aff_dfpw_xx * c_dec + k_c)
+                car_aff_pw[ci] = -car_aff_df[ci]
+            else:
+                car_aff_df[ci] = st.aff_downforce * (0.65 if apply_offseason else 1.0)
+                car_aff_pw[ci] = st.aff_power * (0.65 if apply_offseason else 1.0)
+                car_aff_st[ci] = st.aff_street * (0.65 if apply_offseason else 1.0)
             car_dnf[ci] = float(np.clip(st.dnf_num / max(st.dnf_den, 1.0), 0.02, 0.22))
         else:
             car_base[ci] = -0.75
@@ -209,46 +217,59 @@ def simulate_season_championships(
 
     n_rounds = max(len(calendar_df), 1)
     rows_idx = np.arange(n_sims)[:, None]
+    drv_arange = np.arange(n_drv)[None, :]
+    r_ranks = np.empty((n_sims, n_drv), dtype=np.intp)
+    car_mat = np.zeros((n_drv, n_cars), dtype=np.float64)
+    car_mat[np.arange(n_drv), drv_car_idx] = 1.0
 
-    for r_i, (_, cal) in enumerate(calendar_df.reset_index(drop=True).iterrows()):
+    cal_cids = [str(v) for v in calendar_df["circuit_id"].tolist()]
+    cal_sprints = (
+        [int(v) for v in calendar_df["has_sprint"].tolist()]
+        if "has_sprint" in calendar_df.columns
+        else [0] * len(cal_cids)
+    )
+
+    for r_i, (cid_r, has_sp) in enumerate(zip(cal_cids, cal_sprints)):
         frac = r_i / max(n_rounds - 1, 1)
-        prof = get_circuit_profile(str(cal["circuit_id"]))
-        circ_car_aff = (
-            car_aff_df * (prof.downforce - 0.60)
-            + car_aff_pw * (prof.power_sens - 0.65)
-            + car_aff_st * (prof.is_street - 0.30)
-        )
+        prof = get_circuit_profile(cid_r)
+        if use_eb_aff:
+            circ_car_aff = (
+                car_aff_st * (prof.is_street - 0.30)
+                + car_aff_df * (prof.downforce - prof.power_sens)
+            )
+        else:
+            circ_car_aff = (
+                car_aff_df * (prof.downforce - 0.60)
+                + car_aff_pw * (prof.power_sens - 0.65)
+                + car_aff_st * (prof.is_street - 0.30)
+            )
         # Current round latent strength (n_sims, n_drv)
         car_now = car_season_u + frac * car_drift + circ_car_aff[None, :]
         u_now = cfg.utility_scale * (car_now[:, drv_car_idx] + drv_season_u)
 
         # Sprint race if scheduled
-        if int(cal.get("has_sprint", 0)) == 1:
+        if has_sp == 1:
             s_perf = u_now + rng.gumbel(0.0, cfg.sprint_gumbel_scale, size=(n_sims, n_drv))
             s_dnf = rng.random((n_sims, n_drv)) < (0.45 * total_dnf_prob[None, :])
             s_perf = np.where(s_dnf, -100.0 + rng.uniform(-5, 0, size=(n_sims, n_drv)), s_perf)
             s_ord = np.argsort(-s_perf, axis=1)
-            s_ranks = np.empty_like(s_ord)
-            s_ranks[rows_idx, s_ord] = np.arange(n_drv)[None, :]
-            s_pts = pts_pad_sprint[s_ranks]
+            r_ranks[rows_idx, s_ord] = drv_arange
+            s_pts = pts_pad_sprint[r_ranks]
             wdc_pts += s_pts
-            for ci in range(n_cars):
-                wcc_pts[:, ci] += s_pts[:, drv_car_idx == ci].sum(axis=1)
+            wcc_pts += s_pts @ car_mat
 
         # Main Grand Prix
         r_perf = u_now + rng.gumbel(0.0, cfg.race_gumbel_scale, size=(n_sims, n_drv))
         r_dnf = rng.random((n_sims, n_drv)) < total_dnf_prob[None, :]
         r_perf = np.where(r_dnf, -100.0 + rng.uniform(-5, 0, size=(n_sims, n_drv)), r_perf)
         r_ord = np.argsort(-r_perf, axis=1)
-        r_ranks = np.empty_like(r_ord)
-        r_ranks[rows_idx, r_ord] = np.arange(n_drv)[None, :]
+        r_ranks[rows_idx, r_ord] = drv_arange
         r_pts = pts_pad_race[r_ranks]
 
         wdc_pts += r_pts
         wdc_wins += (r_ranks == 0)
         wdc_podiums += (r_ranks < 3)
-        for ci in range(n_cars):
-            wcc_pts[:, ci] += r_pts[:, drv_car_idx == ci].sum(axis=1)
+        wcc_pts += r_pts @ car_mat
 
     # Break ties by wins (exact FIA countback rule!) + tiny jitter
     wdc_tie = wdc_pts + 1e-3 * wdc_wins + rng.uniform(0, 1e-6, size=(n_sims, n_drv))
@@ -258,12 +279,16 @@ def simulate_season_championships(
     wcc_tie = wcc_pts + rng.uniform(0, 1e-6, size=(n_sims, n_cars))
     wcc_champ = np.argmax(wcc_tie, axis=1)
 
+    p_wdc = np.bincount(wdc_champ, minlength=n_drv) / float(n_sims)
+    p_top3_wdc = np.bincount(wdc_top3.ravel(), minlength=n_drv) / float(n_sims)
+    p_wcc = np.bincount(wcc_champ, minlength=n_cars) / float(n_sims)
+
     drv_out = lineup.copy()
     drv_out["car_rating"] = [round(float(car_base[car_to_idx[c]]), 3) for c in lineup["constructor_lineage"]]
     drv_out["driver_rating"] = [round(float(drv_base[i]), 3) for i in range(n_drv)]
-    drv_out["p_wdc"] = [(wdc_champ == i).mean() for i in range(n_drv)]
+    drv_out["p_wdc"] = p_wdc
     drv_out["fair_wdc_odds"] = np.where(drv_out["p_wdc"] > 1e-4, 1.0 / drv_out["p_wdc"], 999.0)
-    drv_out["p_top3_wdc"] = [(wdc_top3 == i).any(axis=1).mean() for i in range(n_drv)]
+    drv_out["p_top3_wdc"] = p_top3_wdc
     drv_out["exp_pts"] = wdc_pts.mean(axis=0)
     drv_out["exp_wins"] = wdc_wins.mean(axis=0)
     drv_out["exp_podiums"] = wdc_podiums.mean(axis=0)
@@ -279,7 +304,7 @@ def simulate_season_championships(
         "constructor_lineage": cars_uniq,
         "constructor_name": [cname_map.get(c, c) for c in cars_uniq],
         "car_rating": [round(float(car_base[i]), 3) for i in range(n_cars)],
-        "p_wcc": [(wcc_champ == i).mean() for i in range(n_cars)],
+        "p_wcc": p_wcc,
         "exp_pts": wcc_pts.mean(axis=0),
     })
     car_out["fair_wcc_odds"] = np.where(car_out["p_wcc"] > 1e-4, 1.0 / car_out["p_wcc"], 999.0)

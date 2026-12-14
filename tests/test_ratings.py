@@ -174,3 +174,64 @@ def test_empirical_f1_concave_age_curve_and_guarded_m7b_comeback():
     assert v_2021_r1["drv_q_mu"] > -0.55  # Guard prevents catastrophic crash
     assert v_2021_r1["drv_q_var"] > v_2018_end["drv_q_var"] + 0.08  # Fast post-return uncertainty inflation
     assert v_2021_r6["drv_q_mu"] > v_2021_r1["drv_q_mu"] + 0.15  # Rapid on-track re-adaptation by Race 6!
+
+
+def test_eb_two_axis_track_affinity_causal_and_reg_reset():
+    from slipstream.circuits import canonical_circuit, get_circuit_profile
+
+    assert canonical_circuit("sirius") == "sochi"
+    assert get_circuit_profile("sirius").is_street == 1
+
+    # Synthetic season where red_bull excels at high-DF street (monaco) and struggles at low-DF power (monza)
+    rows = []
+    for rnd in range(1, 9):
+        is_monaco = (rnd % 2 == 1)
+        circ = "monaco" if is_monaco else "monza"
+        spec = [
+            ("verstappen", "red_bull", 0.00 if is_monaco else 0.90, 1 if is_monaco else 5),
+            ("perez",      "red_bull", 0.15 if is_monaco else 1.05, 2 if is_monaco else 6),
+            ("leclerc",    "ferrari",  0.80 if is_monaco else 0.00, 5 if is_monaco else 1),
+            ("sainz",      "ferrari",  0.95 if is_monaco else 0.15, 6 if is_monaco else 2),
+            ("norris",     "mclaren",  0.40, 3),
+            ("piastri",    "mclaren",  0.50, 4),
+        ]
+        for idx, (did, cid, qgap, pos) in enumerate(spec, 1):
+            rows.append({
+                "season": 2025,
+                "round": rnd,
+                "circuit_id": circ,
+                "driver_id": did,
+                "driver_dob": "1997-09-30",
+                "constructor_lineage": cid,
+                "grid": idx,
+                "quali_pos": idx,
+                "quali_gap_pct": qgap,
+                "position": pos,
+                "points": max(0.0, 26.0 - 3.0 * pos),
+                "is_dnf": 0,
+                "is_mech_dnf": 0,
+            })
+    df = pd.DataFrame(rows)
+    eng = F1KalmanEngine()
+    out1 = eng.run_history(df)
+
+    # Zero-leakage: perturbing final round must not alter earlier car_circ_aff / drv_circ_aff
+    df2 = df.copy()
+    df2.loc[df2["round"] == 8, "quali_gap_pct"] = 2.0 - df2.loc[df2["round"] == 8, "quali_gap_pct"]
+    out2 = F1KalmanEngine().run_history(df2)
+    prior = out1["round"] < 8
+    assert np.allclose(out1.loc[prior, "car_circ_aff"], out2.loc[prior, "car_circ_aff"])
+    assert np.allclose(out1.loc[prior, "drv_circ_aff"], out2.loc[prior, "drv_circ_aff"])
+
+    # Red Bull learned positive street/high-DF affinity; Ferrari learned negative (power-track specialist)
+    rb_monaco = eng.snapshot_entry("verstappen", "red_bull", "monaco", 2025)["car_circ_aff"]
+    rb_monza = eng.snapshot_entry("verstappen", "red_bull", "monza", 2025)["car_circ_aff"]
+    fer_monza = eng.snapshot_entry("leclerc", "ferrari", "monza", 2025)["car_circ_aff"]
+    assert rb_monaco > 0.05
+    assert rb_monza < -0.05
+    assert fer_monza > 0.05
+
+    # Major reg reset (2026) decays constructor EB track affinity strongly (0.10) vs stable offseason (0.65)
+    before_xx = eng.cars["red_bull"].aff_dfpw_xx
+    eng._apply_offseason_transition(2026)
+    assert np.isclose(eng.cars["red_bull"].aff_dfpw_xx, before_xx * eng.cfg.track_aff_car_reg_decay)

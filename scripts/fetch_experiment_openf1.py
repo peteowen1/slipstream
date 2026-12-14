@@ -326,7 +326,7 @@ def main() -> None:
                 print(f"  testing err: {e}", flush=True)
     test_df = pd.DataFrame(test_rows)
     out_test = RAW / "openf1_preseason_testing.parquet"
-    test_df.to_parquet(out_test, index=False)
+    test_df.to_parquet(out_test, index=False, compression="snappy")
     print(f"Saved {len(test_df)} testing driver-day rows -> {out_test}", flush=True)
 
     # 2. FP2 (+ Sprint weekend FP1 where no FP2 exists) Long-Run Pace & Tyre Deg Slope
@@ -356,7 +356,7 @@ def main() -> None:
                 print(f"  FP2/LR progress {i}/{len(futs)} ({len(lr_rows)} rows)", flush=True)
     lr_df = pd.DataFrame(lr_rows)
     out_lr = RAW / "openf1_fp2_longrun_deg.parquet"
-    lr_df.to_parquet(out_lr, index=False)
+    lr_df.to_parquet(out_lr, index=False, compression="snappy")
     print(f"Saved {len(lr_df)} FP2/LR driver-session rows -> {out_lr}", flush=True)
 
     # 3. Strictly Pre-Lights-Out Race Weather + FP2/FP1 Track Temp
@@ -383,7 +383,7 @@ def main() -> None:
                 print(f"  Weather progress {i}/{len(futs)} ({len(wx_rows)} rows)", flush=True)
     wx_df = pd.DataFrame(wx_rows)
     out_wx = RAW / "openf1_prerace_weather.parquet"
-    wx_df.to_parquet(out_wx, index=False)
+    wx_df.to_parquet(out_wx, index=False, compression="snappy")
     print(f"Saved {len(wx_df)} weather session rows -> {out_wx}", flush=True)
 
 

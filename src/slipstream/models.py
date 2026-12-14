@@ -28,7 +28,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.special import logsumexp
 from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
 
@@ -36,14 +35,26 @@ from .features import STAGE_FEATURES
 
 
 def _softmax_groups(scores: np.ndarray, group_ids: np.ndarray) -> np.ndarray:
-    """Compute within-group softmax probabilities stably."""
-    probs = np.zeros_like(scores, dtype=np.float64)
-    # Group boundaries (assumes contiguous or uses unique index mapping)
-    uniq, inv = np.unique(group_ids, return_inverse=True)
-    for g in range(len(uniq)):
-        mask = inv == g
-        s = scores[mask]
-        probs[mask] = np.exp(s - logsumexp(s))
+    """Compute within-group softmax probabilities stably in O(N log N)."""
+    n = len(scores)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    _, inv = np.unique(group_ids, return_inverse=True)
+    order = np.argsort(inv, kind="mergesort")
+    inv_s = inv[order]
+    s_sorted = np.asarray(scores, dtype=np.float64)[order]
+
+    change = np.flatnonzero(inv_s[1:] != inv_s[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    counts = np.diff(np.concatenate((starts, [n])))
+
+    g_max = np.maximum.reduceat(s_sorted, starts)
+    exp_s = np.exp(s_sorted - np.repeat(g_max, counts))
+    g_sum = np.add.reduceat(exp_s, starts)
+    p_sorted = exp_s / np.repeat(g_sum, counts)
+
+    probs = np.empty(n, dtype=np.float64)
+    probs[order] = p_sorted
     return probs
 
 
@@ -94,37 +105,40 @@ class ConditionalLogitRaceModel:
         n_feat = X.shape[1]
         max_season = float(df["season"].max())
 
-        # Pre-pack races into a padded 3D tensor (R, M, F) for vectorized 50x faster L-BFGS-B!
-        race_groups = []
-        max_m = 0
-        for (_, _), grp in df.groupby(["season", "round"], sort=True):
-            pos_in_df = df.index.get_indexer(grp.index.to_numpy())
-            Xg = X[pos_in_df]
-            ranks = pd.to_numeric(grp[rank_col], errors="coerce").fillna(99).to_numpy()
-            y_bin = grp[target_col].to_numpy(dtype=int)
-            age_yrs = max(0.0, max_season - float(grp["season"].iloc[0]))
-            rw = float(0.5 ** (age_yrs / self.recency_half_life_years))
-            order = np.argsort(ranks)
-            win_pos = np.where(y_bin[order] == 1)[0]
-            win_idx = int(win_pos[0]) if len(win_pos) == 1 else -1
-            race_groups.append((Xg[order], ranks[order], rw, win_idx))
-            if len(order) > max_m:
-                max_m = len(order)
+        # Pre-pack races into a padded 3D tensor (R, M, F) for vectorized L-BFGS-B!
+        seasons_arr = df["season"].to_numpy(dtype=np.int64)
+        rounds_arr = df["round"].to_numpy(dtype=np.int64)
+        ranks_all = pd.to_numeric(df[rank_col], errors="coerce").fillna(99).to_numpy(dtype=np.float64)
+        y_all = df[target_col].to_numpy(dtype=np.int64)
 
-        R = len(race_groups)
+        keys = seasons_arr * 1000 + rounds_arr
+        g_order = np.argsort(keys, kind="mergesort")
+        keys_s = keys[g_order]
+        change = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
+        starts = np.concatenate(([0], change))
+        ends = np.concatenate((change, [len(keys_s)]))
+
+        R = len(starts)
+        max_m = int((ends - starts).max()) if R > 0 else 0
         X_pad = np.zeros((R, max_m, n_feat), dtype=np.float64)
         valid_mask = np.zeros((R, max_m), dtype=bool)
         ranks_pad = np.full((R, max_m), 99.0, dtype=np.float64)
         r_weights = np.zeros(R, dtype=np.float64)
         win_indices = np.full(R, -1, dtype=int)
 
-        for ri, (Xg_ord, ranks_ord, rw, wi) in enumerate(race_groups):
-            m = len(ranks_ord)
-            X_pad[ri, :m, :] = Xg_ord
+        for ri in range(R):
+            idx_g = g_order[starts[ri] : ends[ri]]
+            r_g = ranks_all[idx_g]
+            order = np.argsort(r_g, kind="mergesort")
+            idx_ord = idx_g[order]
+            m = len(idx_ord)
+            X_pad[ri, :m, :] = X[idx_ord]
             valid_mask[ri, :m] = True
-            ranks_pad[ri, :m] = ranks_ord
-            r_weights[ri] = rw
-            win_indices[ri] = wi
+            ranks_pad[ri, :m] = r_g[order]
+            age_yrs = max(0.0, max_season - float(seasons_arr[idx_ord[0]]))
+            r_weights[ri] = float(0.5 ** (age_yrs / self.recency_half_life_years))
+            win_pos = np.flatnonzero(y_all[idx_ord] == 1)
+            win_indices[ri] = int(win_pos[0]) if len(win_pos) == 1 else -1
 
         pl_k = min(self.pl_top_k, len(self.pl_weights), max_m - 1)
         weights_k = self.pl_weights[:pl_k]
@@ -150,9 +164,12 @@ class ConditionalLogitRaceModel:
 
             for j, active_r, wk, rem_mask in slot_data:
                 u_rem = np.where(rem_mask, U[active_r, j:], -1e30)
-                lse = logsumexp(u_rem, axis=1)
+                u_max = u_rem.max(axis=1, keepdims=True)
+                ex = np.where(rem_mask, np.exp(u_rem - u_max), 0.0)
+                s = ex.sum(axis=1, keepdims=True)
+                lse = u_max[:, 0] + np.log(s[:, 0])
                 loss -= float(np.dot(wk, u_rem[:, 0] - lse))
-                p_rem = np.where(rem_mask, np.exp(u_rem - lse[:, None]), 0.0)
+                p_rem = ex / s
                 p_rem[:, 0] -= 1.0
                 dU[active_r, j:] += wk[:, None] * p_rem
 
@@ -181,7 +198,8 @@ class ConditionalLogitRaceModel:
             def temp_nll(log_tau: np.ndarray) -> float:
                 tau = float(np.exp(np.clip(log_tau[0], -2.0, 2.0)))
                 u_s = np.where(vm_w, U_raw * tau, -1e30)
-                lse = logsumexp(u_s, axis=1)
+                u_m = u_s.max(axis=1, keepdims=True)
+                lse = u_m[:, 0] + np.log(np.where(vm_w, np.exp(u_s - u_m), 0.0).sum(axis=1))
                 return float(-np.dot(rw_w, u_s[row_ar, wi_w] - lse) / max(tw, 1.0))
 
             tres = minimize(temp_nll, x0=np.array([0.0]), method="Nelder-Mead")
@@ -226,7 +244,7 @@ class ConditionalLogitRaceModel:
             ).fit(ctr, rank_col=rank_col, target_col=target_col)
             oof_u.append(cm.predict_raw_utility(cte))
             oof_y.append(cte[target_col].to_numpy(dtype=int))
-            oof_g.append((cte["season"].astype(str) + "_" + cte["round"].astype(str)).to_numpy())
+            oof_g.append(cte["season"].to_numpy(dtype=np.int64) * 1000 + cte["round"].to_numpy(dtype=np.int64))
 
         if not oof_u:
             return self.temp_
@@ -234,17 +252,34 @@ class ConditionalLogitRaceModel:
         u_all = np.concatenate(oof_u)
         y_all = np.concatenate(oof_y)
         g_all = np.concatenate(oof_g)
-        uniq, inv = np.unique(g_all, return_inverse=True)
+
+        # Pack into padded 2D (G, max_m) matrix so every Nelder-Mead step is fully vectorized
+        g_order = np.argsort(g_all, kind="mergesort")
+        g_s = g_all[g_order]
+        change = np.flatnonzero(g_s[1:] != g_s[:-1]) + 1
+        starts = np.concatenate(([0], change))
+        ends = np.concatenate((change, [len(g_s)]))
+        G = len(starts)
+        max_m = int((ends - starts).max())
+        u_pad = np.zeros((G, max_m), dtype=np.float64)
+        y_pad = np.zeros((G, max_m), dtype=np.float64)
+        v_mask = np.zeros((G, max_m), dtype=bool)
+        for gi in range(G):
+            idx_g = g_order[starts[gi] : ends[gi]]
+            m = len(idx_g)
+            u_pad[gi, :m] = u_all[idx_g]
+            y_pad[gi, :m] = y_all[idx_g]
+            v_mask[gi, :m] = True
+        y_valid = y_pad[v_mask]
 
         def oof_nll(log_tau: np.ndarray) -> float:
             tau = float(np.exp(np.clip(log_tau[0], -2.0, 2.0)))
-            p = np.zeros_like(u_all, dtype=np.float64)
-            for gi in range(len(uniq)):
-                mk = inv == gi
-                su = u_all[mk] * tau
-                p[mk] = np.exp(su - logsumexp(su))
-            p_c = np.clip(p, 1e-4, 1.0 - 1e-4)
-            return float(-(y_all * np.log(p_c) + (1.0 - y_all) * np.log(1.0 - p_c)).mean())
+            su = np.where(v_mask, u_pad * tau, -1e30)
+            u_m = su.max(axis=1, keepdims=True)
+            ex = np.where(v_mask, np.exp(su - u_m), 0.0)
+            p_mat = ex / ex.sum(axis=1, keepdims=True)
+            p_c = np.clip(p_mat[v_mask], 1e-4, 1.0 - 1e-4)
+            return float(-(y_valid * np.log(p_c) + (1.0 - y_valid) * np.log(1.0 - p_c)).mean())
 
         res_t = minimize(oof_nll, x0=np.array([0.0]), method="Nelder-Mead")
         self.temp_ = float(np.exp(np.clip(res_t.x[0], -2.0, 2.0)))
@@ -255,7 +290,7 @@ class ConditionalLogitRaceModel:
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
         u = self.predict_utility(df)
-        gids = (df["season"].astype(str) + "_" + df["round"].astype(str)).to_numpy()
+        gids = df["season"].to_numpy(dtype=np.int64) * 1000 + df["round"].to_numpy(dtype=np.int64)
         return _softmax_groups(u, gids)
 
     def feature_weights(self) -> pd.Series:
