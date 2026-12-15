@@ -1,0 +1,2 @@
+timestamp_utc	git_sha	hypothesis	status	gate_pass	primary_metric	log_loss	brier	mae	rmse	market_log_loss	delta_ll_vs_market	delta_ll_vs_baseline	bootstrap_p_value	oos_n	runtime_sec	notes
+2026-12-15T05:48:05Z	3377bef	baseline_v0	BASELINE	false	log_loss	0.085043	0.026156	NA	NA	0.089987	-0.004944	0.000000	1.000000	922	26.72	races=45 conc=0.7855 | h2h_dll=-0.02388 ctor_dll=-0.01872 pod_dll=+0.00450 postfp_dll=+0.00016 pole_dll=+0.00461
