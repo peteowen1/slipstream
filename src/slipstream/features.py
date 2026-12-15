@@ -634,6 +634,41 @@ def build_feature_table(
     # Surprise vs pre-weekend rating (detects one-lap over-performers / setup breakthroughs)
     df["quali_vs_prior_surprise"] = df["quali_pace_z"] - df["comb_q_mu_rel_mean"]
 
+    # H9/H12: Strictly causal circuit Safety Car / VSC frequency (prior seasons only, EB-blended with static circ_sc_rate)
+    sc_path = RAW / "openf1_safety_car.parquet"
+    df["causal_sc_rate"] = df["circ_sc_rate"].astype(float)
+    if sc_path.exists():
+        sc_raw = pd.read_parquet(sc_path)
+        sc_aligned = _align_openf1_to_races(sc_raw, races_df)
+        if not sc_aligned.empty:
+            sc_aligned = sc_aligned.merge(
+                races_df[["season", "round", "circuit_id"]].drop_duplicates(["season", "round"]),
+                on=["season", "round"],
+                how="inner",
+            )
+            sc_aligned["_any_sc"] = ((sc_aligned["has_full_sc"] > 0) | (sc_aligned["has_vsc"] > 0)).astype(float)
+            sc_by_cs = sc_aligned.groupby(["circuit_id", "season"], as_index=False)["_any_sc"].agg(
+                sc_sum="sum", sc_n="count"
+            )
+            sc_map: dict[tuple[str, int], tuple[float, float]] = {}
+            all_seasons = sorted(int(s) for s in df["season"].unique())
+            for cid_g, grp in sc_by_cs.groupby("circuit_id"):
+                for s_val in all_seasons:
+                    prior = grp[grp["season"] < s_val]
+                    if not prior.empty:
+                        sc_map[(str(cid_g), s_val)] = (float(prior["sc_sum"].sum()), float(prior["sc_n"].sum()))
+            if sc_map:
+                prior_n = 4.0
+                c_ids = df["circuit_id"].astype(str).tolist()
+                s_ids = df["season"].astype(int).tolist()
+                base_sc = df["circ_sc_rate"].to_numpy(dtype=float)
+                causal_sc = base_sc.copy()
+                for idx_i, (cid_i, s_i) in enumerate(zip(c_ids, s_ids)):
+                    hit = sc_map.get((cid_i, s_i))
+                    if hit is not None:
+                        causal_sc[idx_i] = (prior_n * base_sc[idx_i] + hit[0]) / (prior_n + hit[1])
+                df["causal_sc_rate"] = causal_sc
+
     # Binary targets
     df["y_win"] = (df["position"] == 1).astype(int)
     df["y_podium"] = (df["position"] <= 3).astype(int)
