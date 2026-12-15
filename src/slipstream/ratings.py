@@ -154,6 +154,7 @@ class EntityState:
     # Fast-horizon EWMA (for momentum / upgrade detection)
     q_fast: float = 0.0
     r_fast: float = 0.0
+    last_team_z: float = 0.0
     # Circuit-axis affinities (downforce, power, street, wet) & EB 2-axis ridge accumulators
     aff_downforce: float = 0.0
     aff_power: float = 0.0
@@ -556,6 +557,7 @@ class F1KalmanEngine:
                 c.aff_street *= 0.65
             c.season_pts = 0.0
             c.season_starts = 0
+            c.last_team_z = 0.0
             # Lightly decay DNF counts across seasons so reliability tracks current PU/chassis
             c.dnf_num = c.dnf_num * 0.65 + self.cfg.mech_dnf_prior_rate * self.cfg.mech_dnf_prior_n * 0.35
             c.dnf_den = c.dnf_den * 0.65 + self.cfg.mech_dnf_prior_n * 0.35
@@ -775,14 +777,31 @@ class F1KalmanEngine:
 
         z_thresh = cfg.adaptive_z_thresh
         q_scale = cfg.adaptive_q_scale
+        is_st_track = (prof.is_street == 1)
         for cid, zs in by_car_q_innov.items():
+            c = cars[cid]
             if len(zs) >= 2 and ((zs[0] > 0.0 and zs[1] > 0.0) or (zs[0] < 0.0 and zs[1] < 0.0)):
-                mean_abs_z = abs(sum(zs) / len(zs))
-                if mean_abs_z > z_thresh:
-                    boost = q_scale * (mean_abs_z - z_thresh)
-                    c = cars[cid]
+                mean_z = sum(zs) / len(zs)
+                boost = 0.0
+                if mean_z > 0.0:
+                    # Confirmed 2-race upward upgrade velocity -> rapid adaptation
+                    if c.last_team_z > 0.50 and mean_z > 0.85:
+                        boost = 0.22 * (mean_z - 0.60)
+                    elif mean_z > 1.10:
+                        boost = 0.16 * (mean_z - 1.10)
+                else:
+                    # Downward reaction: guard against single bad street-circuit weekend
+                    abs_z = -mean_z
+                    if c.last_team_z < -0.50 and abs_z > 0.90:
+                        boost = 0.12 * (abs_z - 0.70)
+                    elif (not is_st_track) and abs_z > 1.40:
+                        boost = 0.08 * (abs_z - 1.40)
+                if boost > 0.0:
                     c.q_var = min(c.q_var + boost, 1.40)
                     c.r_var = min(c.r_var + boost, 1.40)
+                c.last_team_z = mean_z
+            elif zs:
+                c.last_team_z = sum(zs) / len(zs)
 
         # Step B: Joint Kalman update for Qualifying Pace & Race Pace
         lr = cfg.affinity_lr

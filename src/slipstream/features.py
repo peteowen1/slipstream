@@ -85,8 +85,10 @@ STAGE2_QUALI_EXTRA: list[str] = [
     "grid_penalty_places",
     "is_front_row",
     "is_pole",
-    "is_p2",
-    "is_p3",
+    "is_pole_x_overtake",
+    "is_p3_p5",
+    "is_clean_side",
+    "clean_side_front",
     "quali_vs_prior_surprise",
     "car_quali_pace_z",
 ]
@@ -623,8 +625,12 @@ def build_feature_table(
     df["grid_penalty_places"] = (grid_clean - qpos_clean).clip(-5.0, 15.0)
     df["is_front_row"] = (grid_clean <= 2.0).astype(float)
     df["is_pole"] = (grid_clean == 1.0).astype(float)
+    df["is_pole_x_overtake"] = df["is_pole"] * df["circ_overtake_diff"]
     df["is_p2"] = (grid_clean == 2.0).astype(float)
     df["is_p3"] = (grid_clean == 3.0).astype(float)
+    df["is_p3_p5"] = ((grid_clean >= 3.0) & (grid_clean <= 5.0)).astype(float)
+    df["is_clean_side"] = ((grid_clean.astype(int) % 2) == 1).astype(float)
+    df["clean_side_front"] = df["is_clean_side"] * df["grid_inv"]
     # Surprise vs pre-weekend rating (detects one-lap over-performers / setup breakthroughs)
     df["quali_vs_prior_surprise"] = df["quali_pace_z"] - df["comb_q_mu_rel_mean"]
 
