@@ -88,6 +88,8 @@ class ConditionalLogitRaceModel:
         self.scaler = StandardScaler()
         self.coef_: np.ndarray | None = None
         self.temp_: float = 1.0
+        self.sc_gamma_: float = 0.0
+        self.target_col_: str = "y_win"
 
     def _prep_X(self, df: pd.DataFrame, fit: bool = False) -> np.ndarray:
         X = df[self.feature_cols].astype(float).fillna(0.0).to_numpy(copy=True)
@@ -184,8 +186,10 @@ class ConditionalLogitRaceModel:
             options={"maxiter": 250, "ftol": 1e-9},
         )
         self.coef_ = res.x
+        self.target_col_ = target_col
+        self.sc_gamma_ = 0.0
 
-        # Calibrate 1-parameter temperature `tau` specifically on Winner/Pole log-loss
+        # Calibrate 1-parameter temperature `tau` (+ causal SC heteroscedastic Gumbel scale for y_win)
         has_win = win_indices >= 0
         if has_win.any():
             U_raw = np.einsum("rmf,f->rm", X_pad[has_win], self.coef_)
@@ -195,15 +199,37 @@ class ConditionalLogitRaceModel:
             row_ar = np.arange(len(wi_w))
             tw = float(rw_w.sum())
 
-            def temp_nll(log_tau: np.ndarray) -> float:
-                tau = float(np.exp(np.clip(log_tau[0], -2.0, 2.0)))
-                u_s = np.where(vm_w, U_raw * tau, -1e30)
-                u_m = u_s.max(axis=1, keepdims=True)
-                lse = u_m[:, 0] + np.log(np.where(vm_w, np.exp(u_s - u_m), 0.0).sum(axis=1))
-                return float(-np.dot(rw_w, u_s[row_ar, wi_w] - lse) / max(tw, 1.0))
+            use_sc_scale = (target_col == "y_win") and ("causal_sc_rate" in df.columns)
+            if use_sc_scale:
+                sc_all = pd.to_numeric(df["causal_sc_rate"], errors="coerce").fillna(0.58).to_numpy(dtype=np.float64)
+                sc_race = np.full(R, 0.58, dtype=np.float64)
+                for ri in range(R):
+                    sc_race[ri] = float(sc_all[g_order[starts[ri]]])
+                sc_delta = sc_race[has_win] - 0.58
 
-            tres = minimize(temp_nll, x0=np.array([0.0]), method="Nelder-Mead")
-            self.temp_ = float(np.exp(np.clip(tres.x[0], -2.0, 2.0)))
+                def temp_sc_nll(params: np.ndarray) -> float:
+                    tau = float(np.exp(np.clip(params[0], -2.0, 2.0)))
+                    gam = float(np.clip(params[1], -0.6, 0.8))
+                    inv_sig = np.exp(-gam * sc_delta)[:, None]
+                    u_s = np.where(vm_w, U_raw * (tau * inv_sig), -1e30)
+                    u_m = u_s.max(axis=1, keepdims=True)
+                    lse = u_m[:, 0] + np.log(np.where(vm_w, np.exp(u_s - u_m), 0.0).sum(axis=1))
+                    nll = float(-np.dot(rw_w, u_s[row_ar, wi_w] - lse) / max(tw, 1.0))
+                    return nll + 0.015 * (gam * gam)
+
+                tres = minimize(temp_sc_nll, x0=np.array([0.0, 0.0]), method="Nelder-Mead")
+                self.temp_ = float(np.exp(np.clip(tres.x[0], -2.0, 2.0)))
+                self.sc_gamma_ = float(np.clip(tres.x[1], -0.6, 0.8))
+            else:
+                def temp_nll(log_tau: np.ndarray) -> float:
+                    tau = float(np.exp(np.clip(log_tau[0], -2.0, 2.0)))
+                    u_s = np.where(vm_w, U_raw * tau, -1e30)
+                    u_m = u_s.max(axis=1, keepdims=True)
+                    lse = u_m[:, 0] + np.log(np.where(vm_w, np.exp(u_s - u_m), 0.0).sum(axis=1))
+                    return float(-np.dot(rw_w, u_s[row_ar, wi_w] - lse) / max(tw, 1.0))
+
+                tres = minimize(temp_nll, x0=np.array([0.0]), method="Nelder-Mead")
+                self.temp_ = float(np.exp(np.clip(tres.x[0], -2.0, 2.0)))
 
         return self
 
@@ -286,7 +312,11 @@ class ConditionalLogitRaceModel:
         return self.temp_
 
     def predict_utility(self, df: pd.DataFrame) -> np.ndarray:
-        return self.predict_raw_utility(df) * self.temp_
+        u = self.predict_raw_utility(df) * self.temp_
+        if self.target_col_ == "y_win" and self.sc_gamma_ != 0.0 and "causal_sc_rate" in df.columns:
+            sc_v = pd.to_numeric(df["causal_sc_rate"], errors="coerce").fillna(0.58).to_numpy(dtype=np.float64)
+            u = u * np.exp(-self.sc_gamma_ * (sc_v - 0.58))
+        return u
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
         u = self.predict_utility(df)
