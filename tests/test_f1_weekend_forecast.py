@@ -194,6 +194,7 @@ def test_real_data_2026_abu_dhabi_all_stages_and_oos_gating(
         "top10",
         "pole",
         "h2h",
+        "safety_car",
     }
 
     # Exact probability sums
@@ -203,12 +204,13 @@ def test_real_data_2026_abu_dhabi_all_stages_and_oos_gating(
     assert abs(sum(r["p_model"] for r in mkts["podium"]) - 3.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["top5"]) - 5.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["top10"]) - 10.0) < 1e-6
+    assert abs(sum(r["p_model"] for r in mkts["safety_car"]) - 1.0) < 1e-6
     for pair in mkts["h2h"]:
         assert abs(pair["p_a"] + pair["p_b"] - 1.0) < 1e-6
 
     # Strict oos_proven gating
     assert all(r["oos_proven"] is expected_top_con_proven for r in mkts["top_constructor"])
-    for non_proven_mkt in ("race_winner", "podium", "top5", "top10", "pole", "h2h"):
+    for non_proven_mkt in ("race_winner", "podium", "top5", "top10", "pole", "h2h", "safety_car"):
         assert all(r["oos_proven"] is False for r in mkts[non_proven_mkt])
         assert all(r["registry_id"] == MARKET_REGISTRY_IDS[non_proven_mkt] for r in mkts[non_proven_mkt])
 
