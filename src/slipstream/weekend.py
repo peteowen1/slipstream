@@ -39,6 +39,11 @@ from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid
 from .models import ConditionalLogitRaceModel, simulate_race_markets
 from .paths import PROCESSED, RAW, ensure_dirs
 from .ratings import F1KalmanEngine
+from .safety_car import (
+    SafetyCarModel,
+    build_safety_car_forecast,
+    load_openf1_safety_car_history,
+)
 
 MODEL_VERSION = "slipstream_v1.3_kalman_openf1"
 R2_BUCKET = "inthegame-data"
@@ -69,6 +74,7 @@ MARKET_REGISTRY_IDS: dict[str, str] = {
     "top10": "slipstream_f1_top10",
     "pole": "slipstream_f1_pole",
     "h2h": "slipstream_f1_h2h",
+    "safety_car": "slipstream_f1_safety_car",
 }
 
 GP_ID_TO_NAME: dict[str, str] = {
@@ -764,6 +770,17 @@ def validate_weekend_forecast_payload(
         if r["oos_proven"] is not False:
             raise ValueError("H2H rows must have oos_proven=False")
 
+    if "safety_car" in markets:
+        sc_rows = markets["safety_car"]
+        if len(sc_rows) != 2:
+            raise ValueError(f"Market 'safety_car' must have 2 rows (Yes/No), got {len(sc_rows)}")
+        sc_sum = sum(float(r["p_model"]) for r in sc_rows)
+        if abs(sc_sum - 1.0) > tol:
+            raise ValueError(f"Market 'safety_car' probabilities sum to {sc_sum:.8f}, expected 1.0")
+        for r in sc_rows:
+            if r["registry_id"] != MARKET_REGISTRY_IDS["safety_car"]:
+                raise ValueError(f"safety_car row has unexpected registry_id={r['registry_id']!r}")
+
 
 def export_f1_weekend_forecast(
     season: int | None = None,
@@ -980,6 +997,36 @@ def export_f1_weekend_forecast(
         circuit_id=circuit_id,
     )
 
+    # Strictly causal Full Safety Car (VSC-excluded) market forecast
+    sc_hist = load_openf1_safety_car_history(feat_df=feat_df)
+    sc_model = SafetyCarModel()
+    if not sc_hist.empty:
+        sc_train = sc_hist[
+            (sc_hist["season"] < target_season)
+            | ((sc_hist["season"] == target_season) & (sc_hist["round"] < target_round))
+        ]
+        if len(sc_train) >= 15:
+            sc_model.fit(sc_train, target_col="has_full_sc")
+    mean_est_dnf = (
+        float(pd.to_numeric(race_df.get("est_dnf_prob", 0.10), errors="coerce").mean())
+        if "est_dnf_prob" in race_df.columns
+        else 0.10
+    )
+    circ_sc_val = (
+        float(pd.to_numeric(race_df["circ_sc_rate"].iloc[0], errors="coerce"))
+        if ("circ_sc_rate" in race_df.columns and pd.notna(race_df["circ_sc_rate"].iloc[0]))
+        else None
+    )
+    safety_car_rows = build_safety_car_forecast(
+        circuit_id=circuit_id,
+        season=int(target_season),
+        is_wet=wet_used,
+        mean_est_dnf=mean_est_dnf if math.isfinite(mean_est_dnf) else 0.10,
+        circ_sc_rate=circ_sc_val if (circ_sc_val is not None and math.isfinite(circ_sc_val)) else None,
+        model=sc_model,
+        registry_id=MARKET_REGISTRY_IDS["safety_car"],
+    )
+
     payload: dict[str, Any] = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_version": MODEL_VERSION,
@@ -1003,6 +1050,7 @@ def export_f1_weekend_forecast(
             "top5": round(sum(r["p_model"] for r in top5_rows), 6),
             "top10": round(sum(r["p_model"] for r in top10_rows), 6),
             "pole": round(sum(r["p_model"] for r in pole_rows), 6),
+            "safety_car": round(sum(r["p_model"] for r in safety_car_rows), 6),
             "h2h_max_sum_err": round(
                 max((abs(r["p_a"] + r["p_b"] - 1.0) for r in h2h_rows), default=0.0), 8
             ),
@@ -1015,6 +1063,7 @@ def export_f1_weekend_forecast(
             "top10": top10_rows,
             "pole": pole_rows,
             "h2h": h2h_rows,
+            "safety_car": safety_car_rows,
         },
     }
 
