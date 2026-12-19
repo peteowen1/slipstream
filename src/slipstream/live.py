@@ -83,7 +83,8 @@ def fetch_sportsbet_f1_live() -> dict[str, dict[str, dict[str, Any]]]:
                                 "url": bet_url,
                                 "event": ename,
                             }
-    except (requests.RequestException, ValueError) as exc:
+    # AttributeError/TypeError/KeyError: the scraped JSON changed shape; keep partial odds, don't abort the forecast.
+    except (requests.RequestException, ValueError, AttributeError, TypeError, KeyError) as exc:
         print(f"[live] Sportsbet fetch error: {type(exc).__name__}: {exc}", flush=True)
     return out
 
