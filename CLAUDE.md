@@ -15,24 +15,12 @@ holds the active queue.
   and `models/` are gitignored and rebuilt cleanly from F1DB + OpenF1 +
   Polymarket/Kalshi public APIs.
 
-## Core Pipeline
+## Pipeline
 
-1. `scripts/01_ingest_history.py` — Instant 3-second bulk download of F1DB
-   (`v2026.23.0+`, 2008–present: races, results, qualifying Q1–Q3, FP1/FP2/FP3,
-   sprints, starting grid penalties, mechanical vs crash `reasonRetired`) plus
-   optional `--with-openf1` weather/long-run telemetry.
-2. `scripts/02_ingest_markets.py` — Archives historical Polymarket CLOB hourly
-   price history (`tag_slug=f1`, 2024–2026) and Kalshi F1 candlesticks + live
-   2027 WDC/WCC markets (`KXF1`, `KXF1CONSTRUCTORS`, `KXF1RACE`, `KXF1POLE`,
-   `KXF1RACEPODIUM`, `KXF1TOPCONSTRUCTOR`).
-3. `scripts/03_train_and_benchmark.py` — Builds zero-leakage feature panel,
-   runs strictly causal walk-forward predictions across Stage 0 (`pre_weekend`),
-   Stage 1 (`post_fp`), and Stage 2 (`post_quali`), and benchmarks OOS vs
-   real Polymarket & Kalshi opening/closing markets.
-4. `scripts/04_live_forecast.py` — Runs 10,000-draw correlated full-season
-   2027 WDC & WCC Monte Carlo simulation, compares against live Sportsbet AU
-   (`competition 1810`) and Kalshi, and writes `data/processed/f1_live_forecasts.json`
-   for ingestion into `C:\dev\betting` Value Bets Hub.
+Numbered scripts `01_ingest_history.py` to `04_live_forecast.py` run in order
+(history, markets, train and benchmark, live forecast). `04` writes
+`data/processed/f1_live_forecasts.json` for ingestion into the `C:\dev\betting`
+Value Bets Hub. Scripts `05` and `06` price the weekend and publish to R2.
 
 ## Modelling Rules (Learned Across the `C:\dev` Ecosystem)
 
