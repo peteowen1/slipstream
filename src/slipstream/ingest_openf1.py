@@ -23,7 +23,24 @@ from .paths import RAW, ensure_dirs
 OPENF1_BASE = "https://api.openf1.org/v1"
 
 
+def _write_unless_worse(df: pd.DataFrame, path: Any, label: str) -> None:
+    """Write df to parquet, but never replace an existing cache with an empty or smaller frame."""
+    if path.exists():
+        try:
+            n_old = len(pd.read_parquet(path))
+        except Exception:
+            n_old = 0
+        if len(df) < n_old:
+            print(f"[openf1] WARNING: new {label} has {len(df)} rows < cached {n_old}; keeping cached file", flush=True)
+            return
+    if df.empty:
+        print(f"[openf1] WARNING: {label} is empty; not writing", flush=True)
+        return
+    df.to_parquet(path, index=False, compression="snappy")
+
+
 def _get_openf1(endpoint: str, params: dict[str, Any], retries: int = 5) -> list[dict[str, Any]]:
+    last_exc: Exception | None = None
     for attempt in range(retries):
         try:
             r = requests.get(f"{OPENF1_BASE}/{endpoint}", params=params, timeout=20)
@@ -35,8 +52,12 @@ def _get_openf1(endpoint: str, params: dict[str, Any], retries: int = 5) -> list
             if r.status_code in (429, 500, 502, 503, 504):
                 time.sleep(min(12.0, 1.2 * (2 ** attempt)))
                 continue
-        except requests.RequestException:
+            print(f"[openf1] {endpoint} {params}: HTTP {r.status_code}", flush=True)
+            return []
+        except requests.RequestException as exc:
             time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+            last_exc = exc
+    print(f"[openf1] {endpoint} {params}: giving up after {retries} attempts ({last_exc or 'retryable HTTP status'})", flush=True)
     return []
 
 
@@ -544,13 +565,16 @@ def ingest_openf1(
     ]
 
     fp_rows: list[dict[str, Any]] = []
+    fp_failed = 0
+    wx_failed = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = [pool.submit(_summarize_practice_session, s) for s in fp_sessions]
         for i, fut in enumerate(as_completed(futs), 1):
             try:
                 fp_rows.extend(fut.result())
-            except Exception:
-                pass
+            except Exception as exc:
+                fp_failed += 1
+                print(f"[openf1] practice session worker failed: {type(exc).__name__}: {exc}", flush=True)
             if i % 30 == 0 or i == len(futs):
                 print(f"[openf1] Practice processed {i}/{len(futs)} ({len(fp_rows)} driver-sessions)", flush=True)
 
@@ -562,12 +586,16 @@ def ingest_openf1(
                 res = fut.result()
                 if res:
                     wx_rows.append(res)
-            except Exception:
-                pass
+            except Exception as exc:
+                wx_failed += 1
+                print(f"[openf1] weather session worker failed: {type(exc).__name__}: {exc}", flush=True)
 
     fp_df = pd.DataFrame(fp_rows)
     wx_df = pd.DataFrame(wx_rows)
-    fp_df.to_parquet(out_fp, index=False, compression="snappy")
-    wx_df.to_parquet(out_wx, index=False, compression="snappy")
+    print(f"[openf1] Failed workers: practice {fp_failed}/{len(fp_sessions)}, weather {wx_failed}/{len(wx_sessions)}", flush=True)
+    if fp_failed > 0.1 * max(len(fp_sessions), 1) or wx_failed > 0.1 * max(len(wx_sessions), 1):
+        print("[openf1] WARNING: more than 10% of sessions failed; results are partial", flush=True)
+    _write_unless_worse(fp_df, out_fp, "practice")
+    _write_unless_worse(wx_df, out_wx, "weather")
     print(f"[openf1] Saved practice={len(fp_df)} rows, weather={len(wx_df)} sessions", flush=True)
     return {"practice": fp_df, "weather": wx_df}

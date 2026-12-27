@@ -43,6 +43,7 @@ def fetch_sportsbet_f1_live() -> dict[str, dict[str, dict[str, Any]]]:
     try:
         r = requests.get(SB_F1_COMP_URL, headers=SB_HEADERS, timeout=12)
         if r.status_code != 200:
+            print(f"[live] Sportsbet competition fetch failed: HTTP {r.status_code}", flush=True)
             return out
         d = r.json()
         evs = d if isinstance(d, list) else d.get("events", [])
@@ -53,6 +54,7 @@ def fetch_sportsbet_f1_live() -> dict[str, dict[str, dict[str, Any]]]:
                 continue
             mr = requests.get(SB_EVENT_MKTS_URL.format(eid=eid), headers=SB_HEADERS, timeout=12)
             if mr.status_code != 200:
+                print(f"[live] Sportsbet markets fetch failed for event {eid}: HTTP {mr.status_code}", flush=True)
                 continue
             mkts = mr.json()
             if not isinstance(mkts, list):
@@ -81,8 +83,9 @@ def fetch_sportsbet_f1_live() -> dict[str, dict[str, dict[str, Any]]]:
                                 "url": bet_url,
                                 "event": ename,
                             }
-    except Exception:
-        pass
+    # AttributeError/TypeError/KeyError: the scraped JSON changed shape; keep partial odds, don't abort the forecast.
+    except (requests.RequestException, ValueError, AttributeError, TypeError, KeyError) as exc:
+        print(f"[live] Sportsbet fetch error: {type(exc).__name__}: {exc}", flush=True)
     return out
 
 # Confirmed 2027 24-race FIA F1 Calendar
@@ -112,6 +115,17 @@ CALENDAR_2027: list[dict[str, Any]] = [
     {"round": 23, "race_name": "Qatar Grand Prix",         "circuit_id": "losail",        "date": "2027-11-28", "has_sprint": 0},
     {"round": 24, "race_name": "Abu Dhabi Grand Prix",     "circuit_id": "yas_marina",    "date": "2027-12-12", "has_sprint": 0},
 ]
+
+
+def next_race(now: datetime | None = None) -> dict[str, Any]:
+    """First 2027 calendar race on or after `now` (race day counts until 15:00 UTC); the last race once the season is over."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    for cal in CALENDAR_2027:
+        if datetime.fromisoformat(f"{cal['date']}T15:00:00+00:00") >= now:
+            return cal
+    return CALENDAR_2027[-1]
 
 
 def _norm(s: str) -> str:
@@ -173,6 +187,9 @@ def generate_live_2027_forecasts(
 
     # Fetch live Sportsbet AU F1 2027 WDC & WCC odds
     sb = fetch_sportsbet_f1_live()
+    if not sb["wdc"] and not sb["wcc"]:
+        print("[live] WARNING: no Sportsbet WDC/WCC odds returned (API failure or no markets); "
+              "sportsbet columns will be empty", flush=True)
 
     # Match WDC rows
     wdc_records = []
@@ -264,7 +281,8 @@ def generate_live_2027_forecasts(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "season": 2027,
         "n_sims": n_sims,
-        "next_race": CALENDAR_2027[0],
+        "next_race": next_race(),
+        "sportsbet_available": bool(sb["wdc"] or sb["wcc"]),
         "wdc_2027": wdc_records,
         "wcc_2027": wcc_records,
     }

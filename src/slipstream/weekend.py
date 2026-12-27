@@ -35,7 +35,7 @@ import pandas as pd
 
 from .circuits import get_circuit_profile
 from .features import POLE_STAGE_FEATURES, STAGE_FEATURES, build_feature_table
-from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid
+from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid, next_race
 from .models import ConditionalLogitRaceModel, simulate_race_markets
 from .paths import PROCESSED, RAW, ensure_dirs
 from .ratings import F1KalmanEngine
@@ -391,9 +391,9 @@ def price_race_weekend(
     if feat_df is None or engine is None:
         feat_df, engine = build_feature_table(save=False)
 
-    # Resolve target race (default: Round 1 of 2027 upcoming calendar)
+    # Resolve target race (default: next upcoming race on the 2027 calendar)
     if season is None or round_num is None:
-        nxt = CALENDAR_2027[0]
+        nxt = next_race()
         season = int(season or 2027)
         round_num = int(round_num or nxt["round"])
 
