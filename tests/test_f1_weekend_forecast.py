@@ -191,7 +191,9 @@ def test_real_data_2026_abu_dhabi_all_stages_and_oos_gating(
         "race_winner",
         "podium",
         "top5",
+        "top6",
         "top10",
+        "to_be_classified",
         "pole",
         "h2h",
         "safety_car",
@@ -203,14 +205,22 @@ def test_real_data_2026_abu_dhabi_all_stages_and_oos_gating(
     assert abs(sum(r["p_model"] for r in mkts["pole"]) - 1.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["podium"]) - 3.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["top5"]) - 5.0) < 1e-6
+    assert abs(sum(r["p_model"] for r in mkts["top6"]) - 6.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["top10"]) - 10.0) < 1e-6
     assert abs(sum(r["p_model"] for r in mkts["safety_car"]) - 1.0) < 1e-6
+    assert len(mkts["to_be_classified"]) >= 18
+    for row in mkts["to_be_classified"]:
+        assert abs(row["p_model"] + row["p_no"] - 1.0) < 1e-6
     for pair in mkts["h2h"]:
         assert abs(pair["p_a"] + pair["p_b"] - 1.0) < 1e-6
 
     # Strict oos_proven gating
     assert all(r["oos_proven"] is expected_top_con_proven for r in mkts["top_constructor"])
-    for non_proven_mkt in ("race_winner", "podium", "top5", "top10", "pole", "h2h", "safety_car"):
+    expected_pq_proven = expected_stage == "post_quali"
+    for pq_mkt in ("top6", "top10", "to_be_classified"):
+        assert all(r["oos_proven"] is expected_pq_proven for r in mkts[pq_mkt])
+        assert all(r["registry_id"] == MARKET_REGISTRY_IDS[pq_mkt] for r in mkts[pq_mkt])
+    for non_proven_mkt in ("race_winner", "podium", "top5", "pole", "h2h", "safety_car"):
         assert all(r["oos_proven"] is False for r in mkts[non_proven_mkt])
         assert all(r["registry_id"] == MARKET_REGISTRY_IDS[non_proven_mkt] for r in mkts[non_proven_mkt])
 

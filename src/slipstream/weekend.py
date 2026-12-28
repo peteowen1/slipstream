@@ -35,10 +35,16 @@ import pandas as pd
 
 from .circuits import get_circuit_profile
 from .features import POLE_STAGE_FEATURES, STAGE_FEATURES, build_feature_table
+from .finish_order import FinishOrderConfig, FinishOrderRankModel
 from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid, next_race
 from .models import ConditionalLogitRaceModel, simulate_race_markets
 from .paths import PROCESSED, RAW, ensure_dirs
 from .ratings import F1KalmanEngine
+from .reliability import (
+    ClassificationHazardConfig,
+    ClassificationHazardModel,
+    compute_causal_classification_features,
+)
 from .safety_car import (
     SafetyCarModel,
     build_safety_car_forecast,
@@ -71,7 +77,9 @@ MARKET_REGISTRY_IDS: dict[str, str] = {
     "race_winner": "slipstream_f1_race_winner",
     "podium": "slipstream_f1_podium",
     "top5": "slipstream_f1_top5",
+    "top6": "slipstream_f1_top6",
     "top10": "slipstream_f1_top10",
+    "to_be_classified": "slipstream_f1_to_be_classified",
     "pole": "slipstream_f1_pole",
     "h2h": "slipstream_f1_h2h",
     "safety_car": "slipstream_f1_safety_car",
@@ -730,6 +738,7 @@ def validate_weekend_forecast_payload(
         "pole": 1.0,
         "podium": 3.0,
         "top5": 5.0,
+        "top6": 6.0,
         "top10": 10.0,
     }
     for mkt_name, target_sum in expected_sums.items():
@@ -741,7 +750,12 @@ def validate_weekend_forecast_payload(
             raise ValueError(
                 f"Market '{mkt_name}' probabilities sum to {total:.8f}, expected {target_sum:.1f}"
             )
-        expected_proven = (mkt_name == "top_constructor") and (stage in OOS_PROVEN_STAGES)
+        if mkt_name == "top_constructor":
+            expected_proven = stage in OOS_PROVEN_STAGES
+        elif mkt_name in ("top6", "top10"):
+            expected_proven = stage == "post_quali"
+        else:
+            expected_proven = False
         expected_reg = MARKET_REGISTRY_IDS[mkt_name]
         for r in rows:
             p = float(r["p_model"])
@@ -755,6 +769,24 @@ def validate_weekend_forecast_payload(
                 raise ValueError(
                     f"Market '{mkt_name}' at stage='{stage}' has oos_proven={r['oos_proven']!r}, "
                     f"expected {expected_proven!r}"
+                )
+
+    if "to_be_classified" in markets:
+        tbc_rows = markets["to_be_classified"]
+        if not tbc_rows:
+            raise ValueError("Market 'to_be_classified' is empty")
+        expected_tbc_proven = stage == "post_quali"
+        for r in tbc_rows:
+            p = float(r["p_model"])
+            p_no = float(r.get("p_no", 1.0 - p))
+            if p <= 0.0 or p >= 1.0 or abs((p + p_no) - 1.0) > tol:
+                raise ValueError(f"Market 'to_be_classified' has invalid probability p={p}, p_no={p_no}")
+            if r["registry_id"] != MARKET_REGISTRY_IDS["to_be_classified"]:
+                raise ValueError(f"to_be_classified row has unexpected registry_id={r['registry_id']!r}")
+            if bool(r["oos_proven"]) is not expected_tbc_proven:
+                raise ValueError(
+                    f"Market 'to_be_classified' at stage='{stage}' has oos_proven={r['oos_proven']!r}, "
+                    f"expected {expected_tbc_proven!r}"
                 )
 
     h2h_rows = markets["h2h"]
@@ -899,6 +931,72 @@ def export_f1_weekend_forecast(
     sim_df["grid"] = race_df["grid_clean"].astype(int).to_numpy()
     sim_df["p_pole_raw"] = [float(p_pole_map.get(str(d), 0.0)) for d in sim_df["driver_id"]]
 
+    # 1b. Strictly causal D-12 TO_BE_CLASSIFIED hazard + D-13 hybrid POINTS_FINISH (top10) & TOP_6_FINISH (top6)
+    race_cls_df = race_df.copy()
+    target_race_id = f"{target_season}_{target_round:02d}"
+    if "race_id" not in race_cls_df.columns or race_cls_df["race_id"].isna().any():
+        race_cls_df["race_id"] = target_race_id
+    if "grid_pos" not in race_cls_df.columns:
+        race_cls_df["grid_pos"] = race_cls_df["grid_clean"]
+    # Strip any outcome fields on the target race to guarantee zero same-race leakage
+    for _oc in ("laps", "position_text", "position_num", "is_dnf", "is_mech_dnf", "reason_retired"):
+        if _oc in race_cls_df.columns:
+            race_cls_df[_oc] = np.nan if _oc not in ("position_text", "reason_retired") else ""
+    train_cls_df = train_df.copy()
+    if "race_id" not in train_cls_df.columns:
+        train_cls_df["race_id"] = (
+            train_cls_df["season"].astype(int).astype(str)
+            + "_"
+            + train_cls_df["round"].astype(int).astype(str).str.zfill(2)
+        )
+    comb_cls = pd.concat([train_cls_df, race_cls_df], ignore_index=True)
+    cls_feat = compute_causal_classification_features(comb_cls, cfg=ClassificationHazardConfig())
+    tr_cls_mask = (cls_feat["season"] < target_season) | (
+        (cls_feat["season"] == target_season) & (cls_feat["round"] < target_round)
+    )
+    te_cls = cls_feat[~tr_cls_mask].copy()
+    tr_cls = cls_feat[tr_cls_mask & (cls_feat["season"] >= 2010)].copy()
+    if len(tr_cls) >= 50 and len(te_cls) == len(race_df):
+        cls_mdl = ClassificationHazardModel().fit(tr_cls, ref_season=float(target_season))
+        p_cls_arr = cls_mdl.predict_proba(te_cls)
+    else:
+        p_cls_arr = np.clip(1.0 - race_df["est_dnf_prob"].to_numpy(dtype=float), 0.15, 0.98)
+    p_cls_map = dict(zip(te_cls["driver_id"].astype(str), p_cls_arr.astype(float)))
+    d12_p_cls = np.array([float(p_cls_map.get(str(d), 0.85)) for d in race_df["driver_id"]], dtype=float)
+    d12_dnf = np.clip(1.0 - d12_p_cls, 0.01, 0.45)
+
+    sim_df["p_classified"] = [float(p_cls_map.get(str(d), 0.85)) for d in sim_df["driver_id"]]
+
+    if export_stage == "post_quali" and len(train_cls_df) >= 100:
+        pl_d12_df = simulate_race_markets(
+            race_df,
+            utilities=u_race,
+            dnf_probs=d12_dnf,
+            epistemic_sd=race_df["comb_r_sd"].to_numpy(),
+            n_sims=n_sims,
+            gumbel_scale=gumbel_scale,
+            seed=seed,
+            return_h2h=False,
+        )
+        fo_cfg = FinishOrderConfig(n_sims=n_sims, gumbel_scale=gumbel_scale)
+        fo_mdl = FinishOrderRankModel(fo_cfg).fit(train_cls_df, ref_season=float(target_season))
+        fo_df = fo_mdl.simulate_race(race_cls_df, dnf_probs=d12_dnf, n_sims=n_sims, seed=seed + 17)
+        w_fo = float(fo_cfg.blend_weight_fo)
+        w_pl = 1.0 - w_fo
+        pl_top10_map = dict(zip(pl_d12_df["driver_id"].astype(str), pl_d12_df["sim_p_top10"].astype(float)))
+        pl_top6_map = dict(zip(pl_d12_df["driver_id"].astype(str), pl_d12_df["sim_p_top6"].astype(float)))
+        fo_top10_map = dict(zip(fo_df["driver_id"].astype(str), fo_df["fo_p_top10"].astype(float)))
+        fo_top6_map = dict(zip(fo_df["driver_id"].astype(str), fo_df["fo_p_top6"].astype(float)))
+        sim_df["hybrid_p_top10"] = [
+            w_pl * pl_top10_map[str(d)] + w_fo * fo_top10_map[str(d)] for d in sim_df["driver_id"]
+        ]
+        sim_df["hybrid_p_top6"] = [
+            w_pl * pl_top6_map[str(d)] + w_fo * fo_top6_map[str(d)] for d in sim_df["driver_id"]
+        ]
+    else:
+        sim_df["hybrid_p_top10"] = sim_df["sim_p_top10"].astype(float)
+        sim_df["hybrid_p_top6"] = sim_df["sim_p_top6"].astype(float)
+
     # 1. Top Constructor (exact sum == 1.0; oos_proven ONLY in post_fp2 / post_quali)
     top_con_proven = export_stage in OOS_PROVEN_STAGES
     con_meta = []
@@ -926,12 +1024,13 @@ def export_f1_weekend_forecast(
         for c, p_val in zip(con_meta, con_probs)
     ]
 
-    # 2. Driver finish markets (race_winner=1.0, podium=3.0, top5=5.0, top10=10.0)
+    # 2. Driver finish markets (race_winner=1.0, podium=3.0, top5=5.0, top6=6.0, top10=10.0)
     def _build_driver_market(
         col: str,
         mkt_key: str,
         target_sum: float,
         include_grid: bool = True,
+        oos_proven_flag: bool = False,
     ) -> list[dict[str, Any]]:
         ordered = sim_df.sort_values([col, "sim_exp_pos", "driver_id"], ascending=[False, True, True])
         probs = round_preserving_sum(
@@ -953,15 +1052,38 @@ def export_f1_weekend_forecast(
             item["p_model"] = p_val
             item["fair_odds"] = _fair_odds(p_val)
             item["registry_id"] = MARKET_REGISTRY_IDS[mkt_key]
-            item["oos_proven"] = False
+            item["oos_proven"] = bool(oos_proven_flag)
             rows_out.append(item)
         return rows_out
 
+    is_post_quali = export_stage == "post_quali"
     race_winner_rows = _build_driver_market("sim_p_win", "race_winner", 1.0)
     podium_rows = _build_driver_market("sim_p_podium", "podium", 3.0)
     top5_rows = _build_driver_market("sim_p_top5", "top5", 5.0)
-    top10_rows = _build_driver_market("sim_p_top10", "top10", 10.0)
+    top6_rows = _build_driver_market("hybrid_p_top6", "top6", 6.0, oos_proven_flag=is_post_quali)
+    top10_rows = _build_driver_market("hybrid_p_top10", "top10", 10.0, oos_proven_flag=is_post_quali)
     pole_rows = _build_driver_market("p_pole_raw", "pole", 1.0, include_grid=False)
+
+    # 2b. Driver TO_BE_CLASSIFIED (D-12 FIA 90% classification hazard, independent Yes/No per driver)
+    tbc_ordered = sim_df.sort_values(["p_classified", "grid", "driver_id"], ascending=[False, True, True])
+    to_be_classified_rows = []
+    for _, r in tbc_ordered.iterrows():
+        p_yes = round(min(0.9999, max(0.0001, float(r["p_classified"]))), 6)
+        p_no = round(1.0 - p_yes, 6)
+        to_be_classified_rows.append({
+            "driver": str(r["driver_name"]),
+            "driver_id": str(r["driver_id"]),
+            "driver_code": str(r["driver_code"]),
+            "constructor": str(r["constructor_name"]),
+            "constructor_id": str(r["constructor_lineage"]),
+            "grid": int(r["grid"]),
+            "p_model": p_yes,
+            "p_no": p_no,
+            "fair_odds": _fair_odds(p_yes),
+            "fair_odds_no": _fair_odds(p_no),
+            "registry_id": MARKET_REGISTRY_IDS["to_be_classified"],
+            "oos_proven": is_post_quali,
+        })
 
     # 3. Curated Driver H2H pairs (exact p_a + p_b == 1.0)
     raw_pairs = _extract_top_h2h_pairs(sim_df, h2h_df, max_cross_pairs=10)
@@ -1048,6 +1170,7 @@ def export_f1_weekend_forecast(
             "race_winner": round(sum(r["p_model"] for r in race_winner_rows), 6),
             "podium": round(sum(r["p_model"] for r in podium_rows), 6),
             "top5": round(sum(r["p_model"] for r in top5_rows), 6),
+            "top6": round(sum(r["p_model"] for r in top6_rows), 6),
             "top10": round(sum(r["p_model"] for r in top10_rows), 6),
             "pole": round(sum(r["p_model"] for r in pole_rows), 6),
             "safety_car": round(sum(r["p_model"] for r in safety_car_rows), 6),
@@ -1060,7 +1183,9 @@ def export_f1_weekend_forecast(
             "race_winner": race_winner_rows,
             "podium": podium_rows,
             "top5": top5_rows,
+            "top6": top6_rows,
             "top10": top10_rows,
+            "to_be_classified": to_be_classified_rows,
             "pole": pole_rows,
             "h2h": h2h_rows,
             "safety_car": safety_car_rows,
