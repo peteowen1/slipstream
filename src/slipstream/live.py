@@ -27,7 +27,7 @@ from .features import build_feature_table
 from .ingest_markets import fetch_kalshi_f1_markets
 from .paths import MARKETS, PROCESSED, RAW, ensure_dirs
 from .ratings import veteran_age_drift
-from .season_sim import SeasonSimConfig, simulate_season_championships
+from .season_sim import SeasonSimConfig, load_preseason_testing_priors, simulate_season_championships
 
 SB_F1_COMP_URL = "https://www.sportsbet.com.au/apigw/sportsbook-sports/Sportsbook/Sports/Competitions/1810/Events?displayType=default"
 SB_EVENT_MKTS_URL = "https://www.sportsbet.com.au/apigw/sportsbook-sports/Sportsbook/Sports/Events/{eid}/Markets"
@@ -158,6 +158,7 @@ def generate_live_2027_forecasts(
     lineup = get_2027_lineup_from_latest_grid()
     cal_df = pd.DataFrame(CALENDAR_2027)
 
+    testing_priors_2027 = load_preseason_testing_priors(2027)
     sim = simulate_season_championships(
         engine=engine,
         lineup_df=lineup,
@@ -165,6 +166,7 @@ def generate_live_2027_forecasts(
         cfg=SeasonSimConfig(n_sims=n_sims, seed=2027),
         apply_offseason=True,
         season=2027,
+        testing_priors=testing_priors_2027 or None,
     )
     drv_df = sim["drivers"]
     con_df = sim["constructors"]

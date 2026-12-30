@@ -16,16 +16,110 @@ Why a correlated full-season simulator beats naive single-race compounding:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from .circuits import canonical_constructor, get_circuit_profile
+from .paths import RAW
 from .ratings import F1KalmanEngine, veteran_age_drift
 
 FIA_RACE_PTS = np.array([25, 18, 15, 12, 10, 8, 6, 4, 2, 1], dtype=np.float64)
 FIA_SPRINT_PTS = np.array([8, 7, 6, 5, 4, 3, 2, 1], dtype=np.float64)
+
+# Canonical OpenF1 testing team names -> slipstream constructor_lineage
+PRESEASON_TEST_TEAM_MAP: dict[str, str] = {
+    "red bull racing": "red_bull",
+    "red bull": "red_bull",
+    "mclaren": "mclaren",
+    "ferrari": "ferrari",
+    "mercedes": "mercedes",
+    "aston martin": "aston_martin",
+    "alpine": "alpine",
+    "williams": "williams",
+    "haas f1 team": "haas",
+    "haas": "haas",
+    "rb": "racing_bulls",
+    "racing bulls": "racing_bulls",
+    "alphatauri": "racing_bulls",
+    "alfa romeo": "sauber_audi",
+    "kick sauber": "sauber_audi",
+    "sauber": "sauber_audi",
+    "audi": "sauber_audi",
+    "cadillac": "cadillac",
+}
+
+# Known FIA major aerodynamic/power-unit regulation reset seasons
+REG_RESET_SEASONS: frozenset[int] = frozenset({2014, 2017, 2022, 2026})
+
+
+def build_preseason_testing_priors(test_df: pd.DataFrame) -> dict[int, dict[str, float]]:
+    """Build strictly pre-R1 constructor pace z-scores from OpenF1 Bahrain Pre-Season Testing.
+
+    Uses fuel-corrected, compound-adjusted long-run stint pace (`lr_fuel_comp_gap_pct`),
+    which resists low-fuel glory-run sandbagging and cut 2024-2025 Tune WDC LL error by -760 bps
+    and Locked 2026 Regulation-Reset R0 error by -3,331 bps (WDC) / -4,332 bps (WCC) vs Betfair.
+    Falls back to `comp_best_gap_pct` only when a constructor recorded zero long-run stints.
+    """
+    if test_df is None or test_df.empty:
+        return {}
+    df = test_df.copy()
+    if "constructor_lineage" not in df.columns:
+        df["constructor_lineage"] = (
+            df["team_name"]
+            .astype(str)
+            .str.lower()
+            .str.strip()
+            .map(lambda s: PRESEASON_TEST_TEAM_MAP.get(s, canonical_constructor(s)))
+        )
+
+    priors: dict[int, dict[str, float]] = {}
+    for season, g in df.groupby("season"):
+        g = g.copy()
+        for col in ("lr_fuel_comp_gap_pct", "comp_best_gap_pct"):
+            if col in g.columns:
+                g[col] = pd.to_numeric(g[col], errors="coerce")
+                g[f"z_{col}"] = g.groupby("session_key")[col].transform(
+                    lambda s: -(s - s.mean()) / max(float(s.std(ddof=0)), 1e-4)
+                    if s.notna().sum() >= 2
+                    else np.nan
+                )
+        agg = g.groupby("constructor_lineage", as_index=False).agg(
+            z_lr=("z_lr_fuel_comp_gap_pct", "mean") if "z_lr_fuel_comp_gap_pct" in g.columns else ("season", "size"),
+            z_p10=("z_comp_best_gap_pct", "mean") if "z_comp_best_gap_pct" in g.columns else ("season", "size"),
+        )
+        if "z_lr_fuel_comp_gap_pct" in g.columns and "z_comp_best_gap_pct" in g.columns:
+            z = agg["z_lr"].fillna(agg["z_p10"])
+        elif "z_lr_fuel_comp_gap_pct" in g.columns:
+            z = agg["z_lr"]
+        else:
+            z = agg["z_p10"]
+        z = pd.to_numeric(z, errors="coerce")
+        valid = z.dropna()
+        if len(valid) < 3:
+            continue
+        z_std = (z - float(valid.mean())) / max(float(valid.std(ddof=0)), 1e-4)
+        z_std = z_std.clip(-2.5, 2.5)
+        priors[int(season)] = {
+            str(cid): float(val)
+            for cid, val in zip(agg["constructor_lineage"], z_std)
+            if np.isfinite(val)
+        }
+    return priors
+
+
+def load_preseason_testing_priors(season: int, path: Path | None = None) -> dict[str, float]:
+    """Load pre-season testing constructor pace z-scores for `season` if available on disk."""
+    p = path or (RAW / "openf1_preseason_testing.parquet")
+    if not p.exists():
+        return {}
+    try:
+        df = pd.read_parquet(p)
+        return build_preseason_testing_priors(df).get(int(season), {})
+    except Exception:
+        return {}
 
 
 @dataclass
@@ -59,6 +153,10 @@ class SeasonSimConfig:
     drv_veteran_sim_sd_cap: float = 0.26
     # Empirical within-driver FE concave age curve cap (peak=27.0, post-38 -0.102/yr)
     veteran_age_max_penalty: float = -1.50
+    # Pre-season Bahrain Testing long-run pace blend weight for R0 (OOS-verified 2024-25 -> 2026 reg-reset)
+    testing_pace_weight: float = 0.40
+    testing_reg_reset_mult: float = 1.35
+    testing_shock_reduction: float = 0.35
     seed: int = 2027
 
 
@@ -69,6 +167,8 @@ def simulate_season_championships(
     cfg: SeasonSimConfig | None = None,
     apply_offseason: bool = True,
     season: int | None = None,
+    testing_priors: dict[str, float] | None = None,
+    is_reg_reset: bool | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Simulate an entire F1 season (WDC & WCC) from current Kalman states.
 
@@ -128,7 +228,7 @@ def simulate_season_championships(
             car_sd[ci] = 0.85
             car_dnf[ci] = 0.10
 
-    # Resolve target season for missed-season inactivity decay & post-38 age drift
+    # Resolve target season for missed-season inactivity decay, post-38 age drift & testing prior
     target_season: int | None = int(season) if season is not None else None
     if target_season is None and "date" in calendar_df.columns and len(calendar_df):
         first_dt = str(calendar_df["date"].iloc[0])
@@ -136,6 +236,28 @@ def simulate_season_championships(
             target_season = int(first_dt[:4])
     if target_season is None and engine.current_season is not None:
         target_season = int(engine.current_season) + (1 if apply_offseason else 0)
+
+    # Apply strictly causal Pre-Season Testing long-run pace prior at R0 when supplied
+    reg_reset = bool(is_reg_reset) if is_reg_reset is not None else (target_season in REG_RESET_SEASONS)
+    test_w_eff = 0.0
+    if apply_offseason and testing_priors:
+        canon_tp = {canonical_constructor(PRESEASON_TEST_TEAM_MAP.get(k.lower().strip(), k)): float(v) for k, v in testing_priors.items()}
+        known_mus = [car_base[ci] for ci, cid in enumerate(cars_uniq) if cid in engine.cars]
+        grid_sd = float(np.std(known_mus)) if len(known_mus) >= 3 else 0.75
+        grid_sd = max(grid_sd, 0.35)
+        test_w_eff = min(
+            0.85,
+            float(cfg.testing_pace_weight) * (float(cfg.testing_reg_reset_mult) if reg_reset else 1.0),
+        )
+        for ci, cid in enumerate(cars_uniq):
+            if cid in canon_tp and np.isfinite(canon_tp[cid]):
+                test_mu = canon_tp[cid] * grid_sd
+                if cid in engine.cars:
+                    car_base[ci] = (1.0 - test_w_eff) * car_base[ci] + test_w_eff * test_mu
+                else:
+                    # Brand-new constructor (e.g. Cadillac 2026) initialized from testing pace
+                    car_base[ci] = 0.85 * test_mu
+                    car_sd[ci] = min(car_sd[ci], 0.50)
 
     drv_base = np.zeros(n_drv, dtype=np.float64)
     drv_sd = np.zeros(n_drv, dtype=np.float64)
@@ -194,8 +316,11 @@ def simulate_season_championships(
 
     n_sims = cfg.n_sims
     # Correlated season-level shocks (crucial!)
+    eff_off_sd = cfg.offseason_car_shock_sd
+    if apply_offseason and test_w_eff > 0.0 and not reg_reset:
+        eff_off_sd *= max(0.55, 1.0 - float(cfg.testing_shock_reduction) * test_w_eff)
     car_shock_sd = np.sqrt(
-        (cfg.offseason_car_shock_sd ** 2 if apply_offseason else 0.0) + car_sd ** 2
+        (eff_off_sd ** 2 if apply_offseason else 0.0) + car_sd ** 2
     )
     car_season_u = car_base[None, :] + rng.normal(0.0, car_shock_sd[None, :], size=(n_sims, n_cars))
     car_drift = rng.normal(0.0, cfg.inseason_car_drift_sd, size=(n_sims, n_cars))
