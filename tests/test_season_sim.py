@@ -4,7 +4,11 @@ import numpy as np
 import pandas as pd
 
 from slipstream.ratings import EntityState, F1KalmanEngine
-from slipstream.season_sim import SeasonSimConfig, simulate_season_championships
+from slipstream.season_sim import (
+    SeasonSimConfig,
+    build_preseason_testing_priors,
+    simulate_season_championships,
+)
 
 
 def test_season_sim_wdc_wcc_coherence_and_correlation():
@@ -83,3 +87,47 @@ def test_season_sim_retired_59yo_comeback_vs_active_veterans():
     assert d.loc["comeback_10", "driver_rating"] < -0.80
     assert d.loc["comeback_20", "driver_rating"] < -1.20
     assert d.loc["norris", "p_wdc"] > d.loc["alonso", "p_wdc"] > d.loc["comeback_20", "p_wdc"]
+
+
+def test_preseason_testing_priors_update_r0_and_new_constructors():
+    test_df = pd.DataFrame([
+        {"season": 2026, "session_key": 1, "team_name": "Mercedes", "lr_fuel_comp_gap_pct": 0.10, "comp_best_gap_pct": 0.20},
+        {"season": 2026, "session_key": 1, "team_name": "Ferrari", "lr_fuel_comp_gap_pct": 0.25, "comp_best_gap_pct": 0.10},
+        {"season": 2026, "session_key": 1, "team_name": "McLaren", "lr_fuel_comp_gap_pct": 0.60, "comp_best_gap_pct": 0.50},
+        {"season": 2026, "session_key": 1, "team_name": "Cadillac", "lr_fuel_comp_gap_pct": 2.40, "comp_best_gap_pct": 2.20},
+    ])
+    priors = build_preseason_testing_priors(test_df)
+    assert 2026 in priors
+    assert priors[2026]["mercedes"] > priors[2026]["ferrari"] > priors[2026]["mclaren"] > priors[2026]["cadillac"]
+
+    eng = F1KalmanEngine()
+    eng.current_season = 2025
+    eng.cars = {
+        "mclaren": EntityState(q_mu=0.90, q_var=0.05, r_mu=0.90, r_var=0.05, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+        "mercedes": EntityState(q_mu=0.10, q_var=0.05, r_mu=0.10, r_var=0.05, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+        "ferrari": EntityState(q_mu=0.40, q_var=0.05, r_mu=0.40, r_var=0.05, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+    }
+    eng.drivers = {
+        "norris": EntityState(q_mu=0.35, q_var=0.02, r_mu=0.35, r_var=0.02, starts=120, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+        "russell": EntityState(q_mu=0.35, q_var=0.02, r_mu=0.35, r_var=0.02, starts=120, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+        "leclerc": EntityState(q_mu=0.35, q_var=0.02, r_mu=0.35, r_var=0.02, starts=120, last_season=2025, dnf_num=1.0, dnf_den=20.0),
+        "bottas": EntityState(q_mu=0.00, q_var=0.05, r_mu=0.00, r_var=0.05, starts=200, last_season=2024, dnf_num=1.0, dnf_den=20.0),
+    }
+    lineup = pd.DataFrame([
+        {"driver_id": "norris", "driver_name": "Lando Norris", "driver_code": "NOR", "constructor_lineage": "mclaren", "constructor_name": "McLaren"},
+        {"driver_id": "russell", "driver_name": "George Russell", "driver_code": "RUS", "constructor_lineage": "mercedes", "constructor_name": "Mercedes"},
+        {"driver_id": "leclerc", "driver_name": "Charles Leclerc", "driver_code": "LEC", "constructor_lineage": "ferrari", "constructor_name": "Ferrari"},
+        {"driver_id": "bottas", "driver_name": "Valtteri Bottas", "driver_code": "BOT", "constructor_lineage": "cadillac", "constructor_name": "Cadillac"},
+    ])
+    cal = pd.DataFrame([{"round": r, "circuit_id": "silverstone", "has_sprint": 0} for r in range(1, 21)])
+    base = simulate_season_championships(eng, lineup, cal, cfg=SeasonSimConfig(n_sims=2000, seed=42), apply_offseason=True, season=2026)
+    with_test = simulate_season_championships(
+        eng, lineup, cal, cfg=SeasonSimConfig(n_sims=2000, seed=42),
+        apply_offseason=True, season=2026, testing_priors=priors[2026],
+    )
+    c_base = base["constructors"].set_index("constructor_lineage")
+    c_test = with_test["constructors"].set_index("constructor_lineage")
+    # Fastest testing team (Mercedes) must gain substantial WCC probability on a reg-reset winter
+    assert c_test.loc["mercedes", "p_wcc"] > c_base.loc["mercedes", "p_wcc"] + 0.08
+    assert c_test.loc["cadillac", "car_rating"] < c_test.loc["mclaren", "car_rating"]
+
