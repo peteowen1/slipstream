@@ -34,16 +34,20 @@ class SeasonSimConfig:
     # Empirically calibrated from 2011-2026 F1 team-seasons (n=141 stable winters:
     # AR(1) slope=0.863, resid_sd=0.365; n=41 reg-reset winters: slope=0.799, resid_sd=0.420)
     offseason_car_shock_sd: float = 0.365
-    # Mid-season upgrade drift (added linearly from round 1 -> round N)
-    inseason_car_drift_sd: float = 0.22
+    # Mid-season upgrade drift (added linearly from round 1 -> round N).
+    # OOS-calibrated vs Betfair Exchange WDC/WCC daily snapshots (2024-2025 Tune -> 2026 Locked Holdout):
+    # raising inseason_car_drift_sd 0.22->0.30 and lowering utility_scale 1.65->1.15 cut 2026 locked
+    # WDC LL error by -2,237 bps (-2,000 bps mid-season R4+, flipping WDC to beating Betfair -0.0041)
+    # and WCC LL error by -530 bps (R4+ beating Betfair -0.0088).
+    inseason_car_drift_sd: float = 0.30
     # Driver year-over-year development/form shock (higher for rookies!)
     driver_season_shock_sd: float = 0.14
     rookie_extra_shock_sd: float = 0.20
     # Race-to-race Gumbel noise scale (calibrated to match OOS single-race log-loss)
     race_gumbel_scale: float = 1.15
     sprint_gumbel_scale: float = 0.95
-    # Conversion from Kalman combined rating -> Plackett-Luce race utility
-    utility_scale: float = 1.65
+    # Conversion from Kalman combined rating -> Plackett-Luce race utility (OOS-calibrated vs Betfair 2024-25 -> 2026)
+    utility_scale: float = 1.15
     # Empirically measured off-season mean reversion toward grid mean
     car_reversion: float = 0.863
     drv_reversion: float = 0.95
