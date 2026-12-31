@@ -131,3 +131,23 @@ def test_preseason_testing_priors_update_r0_and_new_constructors():
     assert c_test.loc["mercedes", "p_wcc"] > c_base.loc["mercedes", "p_wcc"] + 0.08
     assert c_test.loc["cadillac", "car_rating"] < c_test.loc["mclaren", "car_rating"]
 
+
+def test_active_u27_driver_gets_empirical_development_while_inactive_stays_decline_only():
+    eng = F1KalmanEngine()
+    eng.current_season = 2025
+    eng.cars = {"mercedes": EntityState(q_mu=0.5, q_var=0.05, r_mu=0.5, r_var=0.05, last_season=2025, dnf_num=1.0, dnf_den=20.0)}
+    eng.drivers = {
+        "active_19": EntityState(q_mu=0.0, q_var=0.04, r_mu=0.0, r_var=0.04, starts=20, last_season=2025, dob_year=2006.0, dnf_num=1.0, dnf_den=20.0),
+        "inactive_19": EntityState(q_mu=0.0, q_var=0.04, r_mu=0.0, r_var=0.04, starts=20, last_season=2023, dob_year=2006.0, dnf_num=1.0, dnf_den=20.0),
+    }
+    lineup = pd.DataFrame([
+        {"driver_id": "active_19", "driver_name": "Active Teen", "driver_code": "ACT", "constructor_lineage": "mercedes", "constructor_name": "Mercedes"},
+        {"driver_id": "inactive_19", "driver_name": "Inactive Teen", "driver_code": "INA", "constructor_lineage": "mercedes", "constructor_name": "Mercedes"},
+    ])
+    cal = pd.DataFrame([{"round": r, "circuit_id": "silverstone", "has_sprint": 0} for r in range(1, 10)])
+    sim = simulate_season_championships(eng, lineup, cal, cfg=SeasonSimConfig(n_sims=500, seed=7), apply_offseason=True, season=2026)
+    d = sim["drivers"].set_index("driver_id")
+    assert d.loc["active_19", "driver_rating"] > 0.08
+    assert d.loc["inactive_19", "driver_rating"] == 0.0
+
+
