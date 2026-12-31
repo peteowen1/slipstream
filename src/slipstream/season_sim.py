@@ -24,7 +24,7 @@ import pandas as pd
 
 from .circuits import canonical_constructor, get_circuit_profile
 from .paths import RAW
-from .ratings import F1KalmanEngine, veteran_age_drift
+from .ratings import F1KalmanEngine, f1_age_curve_delta, veteran_age_drift
 
 FIA_RACE_PTS = np.array([25, 18, 15, 12, 10, 8, 6, 4, 2, 1], dtype=np.float64)
 FIA_SPRINT_PTS = np.array([8, 7, 6, 5, 4, 3, 2, 1], dtype=np.float64)
@@ -296,6 +296,11 @@ def simulate_season_championships(
                     age_ref=age_ref,
                     max_penalty=cfg.veteran_age_max_penalty,
                 )
+                # Active drivers (competed in the immediately prior season) also receive the
+                # empirical 1980-2018 U27 longitudinal development slope (f1_age_curve_delta),
+                # while inactive/comeback drivers stay strictly decline-only!
+                if apply_offseason and age_ref is not None and st.last_season == target_season - 1:
+                    age_drift += max(0.0, f1_age_curve_delta(age_now, age_ref, alpha_age=1.0))
             drv_base[di] = raw_mu * rev + age_drift
             raw_sd = float(np.sqrt(min(0.60, max(0.5 * (st.q_var + st.r_var), 0.02) + var_add)))
             drv_is_rookie[di] = st.starts < 8
