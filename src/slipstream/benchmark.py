@@ -33,8 +33,14 @@ import pandas as pd
 from scipy.stats import norm
 
 from .circuits import canonical_constructor
-from .features import POLE_STAGE_FEATURES, STAGE_FEATURES
-from .models import ConditionalLogitRaceModel, ResidualXGBRaceModel, simulate_race_markets
+from .features import (
+    POLE_STAGE_FEATURES,
+    PRE_WEEKEND_RACE_FEATURES,
+    PRESEASON_TESTING_OVERLAY_ALPHA,
+    STAGE_FEATURES,
+    apply_preseason_testing_utility_overlay,
+)
+from .models import ConditionalLogitRaceModel, ResidualXGBRaceModel, _softmax_groups, simulate_race_markets
 from .paths import MARKETS
 
 
@@ -131,6 +137,7 @@ def walk_forward_predict(
     feature_cols_override: list[str] | None = None,
     return_h2h: bool = False,
     oof_temp: bool = False,
+    testing_prior_alpha: float | None = None,
 ) -> pd.DataFrame | tuple[pd.DataFrame, dict[tuple[int, int], pd.DataFrame]]:
     """Run strictly causal walk-forward predictions across `eval_seasons`.
 
@@ -145,8 +152,14 @@ def walk_forward_predict(
         fcols = list(feature_cols_override)
     elif target == "pole" and all(c in feat_df.columns for c in POLE_STAGE_FEATURES[stage]):
         fcols = list(POLE_STAGE_FEATURES[stage])
+    elif target == "race_winner" and stage == "pre_weekend" and all(c in feat_df.columns for c in PRE_WEEKEND_RACE_FEATURES):
+        fcols = list(PRE_WEEKEND_RACE_FEATURES)
     else:
         fcols = list(STAGE_FEATURES[stage])
+    if testing_prior_alpha is None:
+        eff_test_alpha = PRESEASON_TESTING_OVERLAY_ALPHA if (stage == "pre_weekend" or target == "pole") else 0.0
+    else:
+        eff_test_alpha = float(testing_prior_alpha)
     rank_col = "quali_pos" if target == "pole" else "position"
     target_col = "y_pole" if target == "pole" else "y_win"
 
@@ -208,10 +221,15 @@ def walk_forward_predict(
 
         race_df = df.iloc[r_start:r_end].copy()
         u_cl = cl_model.predict_utility(race_df)
-        p_cl = cl_model.predict_proba(race_df)
+        if eff_test_alpha > 0.0:
+            u_cl = apply_preseason_testing_utility_overlay(u_cl, race_df, alpha=eff_test_alpha)
+        gids = race_df["season"].to_numpy(dtype=np.int64) * 1000 + race_df["round"].to_numpy(dtype=np.int64)
+        p_cl = _softmax_groups(u_cl, gids)
         if res_model is not None:
             u_ens = res_model.predict_utility(race_df)
-            p_ens = res_model.predict_proba(race_df)
+            if eff_test_alpha > 0.0:
+                u_ens = apply_preseason_testing_utility_overlay(u_ens, race_df, alpha=eff_test_alpha)
+            p_ens = _softmax_groups(u_ens, gids)
         else:
             u_ens = u_cl
             p_ens = p_cl

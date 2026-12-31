@@ -20,7 +20,13 @@ import numpy as np
 import pandas as pd
 
 from .paths import PROCESSED, RAW, ensure_dirs
-from .ratings import F1KalmanEngine, KalmanConfig, compute_pole_state_features
+from .ratings import (
+    F1KalmanEngine,
+    KalmanConfig,
+    compute_pole_state_features,
+    compute_race_peak_state_features,
+)
+from .season_sim import REG_RESET_SEASONS, build_preseason_testing_priors
 
 # Explicitly audited feature lists per stage (zero leakage by construction!)
 STAGE0_FEATURES: list[str] = [
@@ -162,6 +168,66 @@ POLE_STAGE_FEATURES: dict[str, list[str]] = {
     "pre_weekend": STAGE0_FEATURES + POLE_STAGE0_EXTRA,
     "post_fp": STAGE0_FEATURES + POLE_STAGE0_EXTRA + POLE_STAGE1_FP_EXTRA,
 }
+
+# Verified pre-weekend Race Winner feature set (D-14):
+# Adds strictly pre-race faster-teammate ceiling & driver-car pair states (qualifying & race)
+# to eliminate #2-seat drag without touching post_fp or post_quali feature sets.
+PRE_WEEKEND_RACE_EXTRA: list[str] = [
+    "car_q_peak_mu",
+    "car_q_peak_fast",
+    "car_q_peak_mu_rel_top",
+    "car_q_peak_fast_rel_top",
+    "pair_q_mu",
+    "pair_q_fast",
+    "pair_q_mu_rel_top",
+    "pair_q_fast_rel_top",
+    "car_r_peak_mu",
+    "car_r_peak_fast",
+    "car_r_peak_mu_rel_top",
+    "car_r_peak_fast_rel_top",
+    "pair_r_mu",
+    "pair_r_fast",
+    "pair_r_mu_rel_top",
+    "pair_r_fast_rel_top",
+    "drv_tm_q_fast",
+]
+
+PRE_WEEKEND_RACE_FEATURES: list[str] = STAGE0_FEATURES + PRE_WEEKEND_RACE_EXTRA
+
+# Strictly pre-R1 Bahrain Pre-Season Testing utility overlay defaults (D-14,
+# frozen on 2023-2025 Tune and locked-verified on 2026 reg-reset & 2025-2026 Pole).
+PRESEASON_TESTING_OVERLAY_ALPHA: float = 0.85
+PRESEASON_TESTING_OVERLAY_DECAY_ROUNDS: float = 2.5
+PRESEASON_TESTING_OVERLAY_REG_MULT: float = 1.5
+
+
+def apply_preseason_testing_utility_overlay(
+    utilities: np.ndarray,
+    race_df: pd.DataFrame,
+    alpha: float = PRESEASON_TESTING_OVERLAY_ALPHA,
+    decay_rounds: float = PRESEASON_TESTING_OVERLAY_DECAY_ROUNDS,
+    reg_reset_mult: float = PRESEASON_TESTING_OVERLAY_REG_MULT,
+) -> np.ndarray:
+    """Add exponentially decaying pre-R1 Bahrain Pre-Season Testing pace prior to race utilities.
+
+    Strictly causal: ``test_car_z`` is computed from February pre-season testing before Round 1
+    and decays smoothly via ``alpha * (reg_reset_mult if reg_reset else 1.0) * exp(-(round - 1) / decay_rounds)``.
+    Returns ``utilities`` unchanged when ``alpha <= 0`` or testing data is unavailable.
+    """
+    u = np.asarray(utilities, dtype=np.float64).copy()
+    if alpha <= 0.0 or len(race_df) == 0:
+        return u
+    if "test_car_z" not in race_df.columns or "test_has" not in race_df.columns:
+        return u
+    has_arr = pd.to_numeric(race_df["test_has"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    if float(has_arr.mean()) <= 0.5:
+        return u
+    season = int(race_df["season"].iloc[0])
+    round_num = max(1, int(race_df["round"].iloc[0]))
+    is_rr = season in REG_RESET_SEASONS
+    w_r = float(alpha) * (float(reg_reset_mult) if is_rr else 1.0) * float(np.exp(-(round_num - 1) / max(float(decay_rounds), 1e-4)))
+    tz = pd.to_numeric(race_df["test_car_z"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    return u + w_r * tz
 
 
 # Verified untouched-2026 OOS winner (V1_ExpA1_FP2_LR_Deg):
@@ -327,8 +393,24 @@ def build_feature_table(
     # Run online Kalman ratings strictly sequentially
     engine = F1KalmanEngine(cfg=cfg)
     df = engine.run_history(df, weather_by_race=weather_by_race)
-    # Attach strictly pre-race qualifying state-space features (faster-teammate ceiling, pair state, poles)
+    # Attach strictly pre-race qualifying & race peak/pair state-space features
     df = compute_pole_state_features(df)
+    df = compute_race_peak_state_features(df)
+
+    # Attach strictly pre-R1 Bahrain Pre-Season Testing constructor z-scores when cached
+    test_path = RAW / "openf1_preseason_testing.parquet"
+    test_z = np.zeros(len(df), dtype=np.float64)
+    test_has = np.zeros(len(df), dtype=np.float64)
+    if test_path.exists():
+        tp_map = build_preseason_testing_priors(pd.read_parquet(test_path))
+        if tp_map:
+            for idx_i, (szn_i, cid_i) in enumerate(zip(df["season"].tolist(), df["constructor_lineage"].astype(str).tolist())):
+                s_tp = tp_map.get(int(szn_i))
+                if s_tp and cid_i in s_tp:
+                    test_z[idx_i] = float(s_tp[cid_i])
+                    test_has[idx_i] = 1.0
+    df["test_car_z"] = test_z
+    df["test_has"] = test_has
 
     # Relative championship points (normalized within race)
     for col in ("drv_season_pts", "car_season_pts"):
@@ -669,7 +751,8 @@ def build_feature_table(
                         causal_sc[idx_i] = (prior_n * base_sc[idx_i] + hit[0]) / (prior_n + hit[1])
                 df["causal_sc_rate"] = causal_sc
 
-    # Binary targets
+    # Binary targets (defragment before final column assignments)
+    df = df.copy()
     df["y_win"] = (df["position"] == 1).astype(int)
     df["y_podium"] = (df["position"] <= 3).astype(int)
     df["y_top5"] = (df["position"] <= 5).astype(int)
