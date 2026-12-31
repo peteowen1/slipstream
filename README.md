@@ -1,4 +1,4 @@
-# slipstream
+# slipstream <img src="man/figures/logo.png" align="right" height="139" alt="slipstream hex logo" />
 
 Formula 1 driver & constructor rating, multi-stage race simulation, and
 market-benchmarked odds forecasting engine.
