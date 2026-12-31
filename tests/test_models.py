@@ -130,3 +130,61 @@ def test_oof_temperature_calibration_runs():
     assert 0.1 < tau < 5.0
     p = m.predict_proba(df)
     assert np.all(np.isfinite(p)) and np.all((p > 0) & (p < 1))
+
+
+def test_pre_weekend_race_features_zero_weekend_leakage():
+    from slipstream.features import PRE_WEEKEND_RACE_FEATURES, STAGE1_FP_EXTRA, STAGE2_QUALI_EXTRA
+
+    forbidden = (
+        set(STAGE1_FP_EXTRA)
+        | set(STAGE2_QUALI_EXTRA)
+        | {"quali_pos", "quali_gap_pct", "best_q_sec", "y_pole", "y_win", "position"}
+    )
+    leaked = forbidden.intersection(PRE_WEEKEND_RACE_FEATURES)
+    assert not leaked, f"Leaked columns in PRE_WEEKEND_RACE_FEATURES: {leaked}"
+
+
+def test_race_peak_state_features_strictly_causal():
+    from slipstream.ratings import compute_race_peak_state_features
+
+    df = _make_fake_races(6, 8)
+    df["is_mech_dnf"] = 0
+    df["comb_r_mu"] = df["f1"]
+    df["car_r_mu"] = df["f1"] * 0.7
+    df["car_r_fast"] = df["f1"] * 0.7
+
+    out1 = compute_race_peak_state_features(df)
+
+    df2 = df.copy()
+    last_mask = (df2["season"] == df2["season"].max()) & (df2["round"] == df2["round"].max())
+    df2.loc[last_mask, "position"] = 9 - df2.loc[last_mask, "position"]
+    out2 = compute_race_peak_state_features(df2)
+
+    prior_mask = ~((out1["season"] == out1["season"].max()) & (out1["round"] == out1["round"].max()))
+    for col in ("pair_r_mu", "pair_r_fast", "car_r_peak_mu", "car_r_peak_fast"):
+        assert np.allclose(out1.loc[prior_mask, col], out2.loc[prior_mask, col], equal_nan=True)
+
+
+def test_preseason_testing_utility_overlay_decay_and_reg_reset():
+    from slipstream.features import apply_preseason_testing_utility_overlay
+
+    base_u = np.array([1.0, 0.0, -1.0], dtype=float)
+    r1_stable = pd.DataFrame({
+        "season": [2025, 2025, 2025],
+        "round": [1, 1, 1],
+        "test_car_z": [1.5, 0.0, -1.5],
+        "test_has": [1.0, 1.0, 1.0],
+    })
+    r5_stable = r1_stable.assign(round=5)
+    r1_reset = r1_stable.assign(season=2026)
+    r1_no_data = r1_stable.assign(test_has=0.0)
+
+    u_r1 = apply_preseason_testing_utility_overlay(base_u, r1_stable, alpha=0.85)
+    u_r5 = apply_preseason_testing_utility_overlay(base_u, r5_stable, alpha=0.85)
+    u_rr = apply_preseason_testing_utility_overlay(base_u, r1_reset, alpha=0.85)
+    u_nd = apply_preseason_testing_utility_overlay(base_u, r1_no_data, alpha=0.85)
+
+    assert np.allclose(u_nd, base_u)
+    # Stronger boost in R1 than R5, and stronger in reg-reset year (2026) than stable year (2025)
+    assert (u_rr[0] - base_u[0]) > (u_r1[0] - base_u[0]) > (u_r5[0] - base_u[0]) > 0.0
+    assert (u_r1[2] - base_u[2]) < 0.0

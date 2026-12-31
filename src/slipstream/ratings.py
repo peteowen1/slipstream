@@ -1440,3 +1440,129 @@ def compute_pole_state_features(df_in: pd.DataFrame) -> pd.DataFrame:
     for col in ("pair_q_mu", "pair_q_fast", "pair_q_phys", "car_q_peak_mu", "car_q_peak_fast", "comb_peak_q", "comb_q_fast_pure"):
         out[f"{col}_rel_top"] = out[col] - out.groupby(["season", "round"])[col].transform("max")
     return out
+
+
+def compute_race_peak_state_features(df_in: pd.DataFrame) -> pd.DataFrame:
+    """Strictly pre-race faster-teammate race ceiling & driver-constructor pair race states.
+
+    Mirrors ``compute_pole_state_features`` for Sunday race finishing pace (masking mechanical
+    DNFs identically to ``F1KalmanEngine``) so an asymmetric #2 seat (e.g. Red Bull 2024-2025)
+    cannot drag down the #1 driver's pre-weekend win rating. Every snapshot for
+    ``(season, round)`` is recorded STRICTLY BEFORE observing ``(season, round)``.
+    """
+    df = df_in.sort_values(["season", "round", "driver_id"]).reset_index(drop=True)
+    n_total = len(df)
+    if n_total == 0:
+        return df
+
+    seasons_arr = df["season"].to_numpy(dtype=np.int64)
+    rounds_arr = df["round"].to_numpy(dtype=np.int64)
+    pos_arr = (
+        pd.to_numeric(df["position"], errors="coerce").fillna(20.0).to_numpy(dtype=np.float64)
+        if "position" in df.columns
+        else np.full(n_total, 20.0, dtype=np.float64)
+    )
+    mech_arr = (
+        pd.to_numeric(df["is_mech_dnf"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+        if "is_mech_dnf" in df.columns
+        else np.zeros(n_total, dtype=np.int64)
+    )
+
+    race_keys = seasons_arr * 1000 + rounds_arr
+    change_idx = np.flatnonzero(race_keys[1:] != race_keys[:-1]) + 1
+    starts = np.concatenate(([0], change_idx))
+    ends = np.concatenate((change_idx, [n_total]))
+
+    z_r = np.full(n_total, np.nan, dtype=np.float64)
+    for s_idx, e_idx in zip(starts, ends):
+        m = e_idx - s_idx
+        if m <= 1:
+            continue
+        p = np.clip(pos_arr[s_idx:e_idx], 1.0, float(m))
+        sc = norm.ppf(np.clip((m - p + 0.625) / (m + 0.25), 0.01, 0.99))
+        z_r[s_idx:e_idx] = np.where(mech_arr[s_idx:e_idx] == 0, sc, np.nan)
+
+    dids_all = [str(v) for v in df["driver_id"].tolist()]
+    cids_all = [str(v) for v in df["constructor_lineage"].tolist()]
+    comb_r_all = df["comb_r_mu"].to_numpy(dtype=np.float64)
+    car_r_all = df["car_r_mu"].to_numpy(dtype=np.float64)
+    car_rf_all = df["car_r_fast"].to_numpy(dtype=np.float64)
+
+    pair_r_slow: dict[tuple[str, str], float] = {}
+    pair_r_fast: dict[tuple[str, str], float] = {}
+    pair_r_n: dict[tuple[str, str], int] = {}
+    car_r_peak_slow: dict[str, float] = {}
+    car_r_peak_fast: dict[str, float] = {}
+
+    b_prs = np.empty(n_total, dtype=np.float64)
+    b_prf = np.empty(n_total, dtype=np.float64)
+    b_cps = np.empty(n_total, dtype=np.float64)
+    b_cpf = np.empty(n_total, dtype=np.float64)
+    last_season: int | None = None
+
+    for s_idx, e_idx in zip(starts, ends):
+        s_i = int(seasons_arr[s_idx])
+        r_i = int(rounds_arr[s_idx])
+        if last_season is not None and s_i > last_season:
+            reg_mag = MAJOR_REG_RESET_YEARS.get(s_i, 0.0)
+            car_keep = 0.68 * (1.0 - reg_mag * 0.82)
+            pk_keep = 0.72 * (1.0 - reg_mag * 0.72)
+            for k in car_r_peak_slow:
+                v = car_r_peak_slow[k] * car_keep
+                car_r_peak_slow[k] = v
+                car_r_peak_fast[k] = v
+            for k in pair_r_slow:
+                v = pair_r_slow[k] * pk_keep
+                pair_r_slow[k] = v
+                pair_r_fast[k] = v
+        last_season = s_i
+        is_reg_r1 = 1.0 if (MAJOR_REG_RESET_YEARS.get(s_i, 0.0) >= 0.8 and r_i <= 2) else 0.0
+
+        car_rows: dict[str, list[int]] = {}
+        # 1. Strictly pre-race snapshots BEFORE updating with this race!
+        for idx in range(s_idx, e_idx):
+            did = dids_all[idx]
+            cid = cids_all[idx]
+            car_rows.setdefault(cid, []).append(idx)
+            pk = (did, cid)
+            p_n = pair_r_n.get(pk, 0)
+            fb = float(comb_r_all[idx])
+            alpha_p = p_n / (p_n + 3.0)
+            b_prs[idx] = alpha_p * pair_r_slow.get(pk, fb) + (1.0 - alpha_p) * fb
+            b_prf[idx] = alpha_p * pair_r_fast.get(pk, fb) + (1.0 - alpha_p) * fb
+            b_cps[idx] = car_r_peak_slow.get(cid, float(car_r_all[idx]))
+            b_cpf[idx] = car_r_peak_fast.get(cid, float(car_rf_all[idx]))
+
+        # 2. Strictly post-race updates
+        for cid_s, idxs in car_rows.items():
+            vals = [float(z_r[i]) for i in idxs if math.isfinite(z_r[i])]
+            if vals:
+                peak_z = 0.75 * max(vals) + 0.25 * (sum(vals) / len(vals))
+                car_r_peak_slow[cid_s] = 0.72 * car_r_peak_slow.get(cid_s, peak_z) + 0.28 * peak_z
+                car_r_peak_fast[cid_s] = 0.42 * car_r_peak_fast.get(cid_s, peak_z) + 0.58 * peak_z
+
+        for idx in range(s_idx, e_idx):
+            zv = float(z_r[idx])
+            if not math.isfinite(zv):
+                continue
+            pk = (dids_all[idx], cids_all[idx])
+            n_prev = pair_r_n.get(pk, 0)
+            a_slow = 0.45 if (n_prev < 3 or is_reg_r1 > 0.5) else 0.26
+            a_fast = 0.65 if (n_prev < 3 or is_reg_r1 > 0.5) else 0.50
+            pair_r_slow[pk] = (1.0 - a_slow) * pair_r_slow.get(pk, zv) + a_slow * zv
+            pair_r_fast[pk] = (1.0 - a_fast) * pair_r_fast.get(pk, zv) + a_fast * zv
+            pair_r_n[pk] = n_prev + 1
+
+    edf = pd.DataFrame(
+        {
+            "pair_r_mu": b_prs,
+            "pair_r_fast": b_prf,
+            "car_r_peak_mu": b_cps,
+            "car_r_peak_fast": b_cpf,
+        },
+        index=df.index,
+    )
+    out = pd.concat([df, edf], axis=1)
+    for col in ("pair_r_mu", "pair_r_fast", "car_r_peak_mu", "car_r_peak_fast"):
+        out[f"{col}_rel_top"] = out[col] - out.groupby(["season", "round"])[col].transform("max")
+    return out

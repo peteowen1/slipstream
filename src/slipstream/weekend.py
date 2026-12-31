@@ -34,12 +34,20 @@ import numpy as np
 import pandas as pd
 
 from .circuits import get_circuit_profile
-from .features import POLE_STAGE_FEATURES, STAGE_FEATURES, build_feature_table
+from .features import (
+    POLE_STAGE_FEATURES,
+    PRE_WEEKEND_RACE_FEATURES,
+    PRESEASON_TESTING_OVERLAY_ALPHA,
+    STAGE_FEATURES,
+    apply_preseason_testing_utility_overlay,
+    build_feature_table,
+)
 from .finish_order import FinishOrderConfig, FinishOrderRankModel
 from .live import CALENDAR_2027, get_2027_lineup_from_latest_grid, next_race
-from .models import ConditionalLogitRaceModel, simulate_race_markets
+from .models import ConditionalLogitRaceModel, _softmax_groups, simulate_race_markets
 from .paths import PROCESSED, RAW, ensure_dirs
 from .ratings import F1KalmanEngine
+from .season_sim import load_preseason_testing_priors
 from .reliability import (
     ClassificationHazardConfig,
     ClassificationHazardModel,
@@ -276,6 +284,18 @@ def _build_upcoming_race_df(
     for col in ("pair_q_mu", "pair_q_fast", "pair_q_phys", "car_q_peak_mu", "car_q_peak_fast", "comb_peak_q", "comb_q_fast_pure"):
         df[f"{col}_rel_top"] = df[col] - float(df[col].max())
 
+    # Pre-weekend race peak/pair fallbacks + pre-R1 Bahrain Testing prior for upcoming live races
+    df["pair_r_mu"] = df["comb_r_mu"]
+    df["pair_r_fast"] = df["car_r_fast"] + df["drv_r_mu"]
+    df["car_r_peak_mu"] = df["car_r_mu"]
+    df["car_r_peak_fast"] = df["car_r_fast"]
+    for col in ("pair_r_mu", "pair_r_fast", "car_r_peak_mu", "car_r_peak_fast"):
+        df[f"{col}_rel_top"] = df[col] - float(df[col].max())
+
+    tp = load_preseason_testing_priors(season)
+    df["test_car_z"] = [float(tp.get(str(c), 0.0)) for c in df["constructor_lineage"]]
+    df["test_has"] = [1.0 if str(c) in tp else 0.0 for c in df["constructor_lineage"]]
+
     df["fp_z10_wavg"] = df["fp_wavg_z"]
     df["fp_final_z10"] = df["fp3_z"]
     df["fp_gap_t3_wavg"] = df["fp_wavg_rel_top"] * 0.45
@@ -446,15 +466,23 @@ def price_race_weekend(
         )
 
     n_train_races = int(train_df[["season", "round"]].drop_duplicates().shape[0])
-    fcols = STAGE_FEATURES[stage]
+    if stage == "pre_weekend" and all(c in train_df.columns and c in race_df.columns for c in PRE_WEEKEND_RACE_FEATURES):
+        fcols = PRE_WEEKEND_RACE_FEATURES
+        race_l2 = 25.0 if l2_reg == 6.0 else l2_reg
+    else:
+        fcols = STAGE_FEATURES[stage]
+        race_l2 = l2_reg
     model = ConditionalLogitRaceModel(
         feature_cols=fcols,
-        l2_reg=l2_reg,
+        l2_reg=race_l2,
         pl_top_k=pl_top_k,
     ).fit(train_df, rank_col="position", target_col="y_win")
 
     u_race = model.predict_utility(race_df)
-    p_win_exact = model.predict_proba(race_df)
+    if stage == "pre_weekend":
+        u_race = apply_preseason_testing_utility_overlay(u_race, race_df, alpha=PRESEASON_TESTING_OVERLAY_ALPHA)
+    gids_race = race_df["season"].to_numpy(dtype=np.int64) * 1000 + race_df["round"].to_numpy(dtype=np.int64)
+    p_win_exact = _softmax_groups(u_race, gids_race)
 
     # For pre-qualifying stages (`pre_weekend` / `post_fp`), also compute strictly zero-leakage Pole odds!
     p_pole_map: dict[str, float] = {}
@@ -467,7 +495,10 @@ def price_race_weekend(
             pl_top_k=pl_top_k,
         ).fit(train_df, rank_col="quali_pos", target_col="y_pole")
         pole_model.calibrate_temperature_oof(train_df, rank_col="quali_pos", target_col="y_pole", n_cal_seasons=4)
-        p_pole_arr = pole_model.predict_proba(race_df)
+        u_pole = apply_preseason_testing_utility_overlay(
+            pole_model.predict_utility(race_df), race_df, alpha=PRESEASON_TESTING_OVERLAY_ALPHA
+        )
+        p_pole_arr = _softmax_groups(u_pole, gids_race)
         p_pole_map = dict(zip(race_df["driver_id"].astype(str), p_pole_arr.astype(float)))
 
     sim_df, h2h_df = simulate_race_markets(
@@ -892,13 +923,20 @@ def export_f1_weekend_forecast(
         )
 
     n_train_races = int(train_df[["season", "round"]].drop_duplicates().shape[0])
-    fcols = STAGE_FEATURES[model_stage]
+    if model_stage == "pre_weekend" and all(c in train_df.columns and c in race_df.columns for c in PRE_WEEKEND_RACE_FEATURES):
+        fcols = PRE_WEEKEND_RACE_FEATURES
+        race_l2 = 25.0 if l2_reg == 6.0 else l2_reg
+    else:
+        fcols = STAGE_FEATURES[model_stage]
+        race_l2 = l2_reg
     race_model = ConditionalLogitRaceModel(
         feature_cols=fcols,
-        l2_reg=l2_reg,
+        l2_reg=race_l2,
         pl_top_k=pl_top_k,
     ).fit(train_df, rank_col="position", target_col="y_win")
     u_race = race_model.predict_utility(race_df)
+    if model_stage == "pre_weekend":
+        u_race = apply_preseason_testing_utility_overlay(u_race, race_df, alpha=PRESEASON_TESTING_OVERLAY_ALPHA)
 
     # Strictly zero-leakage Pole model: NEVER uses post_quali features!
     pole_stage_internal = "pre_weekend" if model_stage == "pre_weekend" else "post_fp"
@@ -915,7 +953,11 @@ def export_f1_weekend_forecast(
     pole_model.calibrate_temperature_oof(
         train_df, rank_col="quali_pos", target_col="y_pole", n_cal_seasons=4
     )
-    p_pole_arr = pole_model.predict_proba(race_df)
+    gids_race = race_df["season"].to_numpy(dtype=np.int64) * 1000 + race_df["round"].to_numpy(dtype=np.int64)
+    u_pole = apply_preseason_testing_utility_overlay(
+        pole_model.predict_utility(race_df), race_df, alpha=PRESEASON_TESTING_OVERLAY_ALPHA
+    )
+    p_pole_arr = _softmax_groups(u_pole, gids_race)
     p_pole_map = dict(zip(race_df["driver_id"].astype(str), p_pole_arr.astype(float)))
 
     sim_df, h2h_df = simulate_race_markets(

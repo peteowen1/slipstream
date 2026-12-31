@@ -60,11 +60,14 @@ def main() -> None:
         key = (target, stage)
         if key not in cache_preds:
             need_h2h = (target == "race_winner" and stage == "post_quali")
-            # Pre-2025-CV-selected Pole settings (causal OOF temperature + proper Ridge scaling);
-            # Race models keep verified v1.1 settings untouched!
+            # Pre-2025-CV-selected Pole & Pre-Weekend Race settings;
+            # Post-FP & Post-Quali Race models keep verified H12 settings untouched!
             if target == "pole":
                 l2_use = 80.0 if stage == "pre_weekend" else 25.0
                 oof_use = True
+            elif stage == "pre_weekend":
+                l2_use = 25.0
+                oof_use = False
             else:
                 l2_use = 6.0
                 oof_use = False
