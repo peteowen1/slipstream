@@ -37,7 +37,7 @@ STREET_WALLED_CIRCUITS: frozenset[str] = frozenset({
 REG_RESET_YEARS: frozenset[int] = frozenset(MAJOR_REG_RESET_YEARS.keys()) | {2009}
 
 NON_CLASSIFIED_CODES: frozenset[str] = frozenset({
-    "DSQ", "DQ", "EX", "DNS", "DNQ", "DNPQ", "WD",
+    "DSQ", "DQ", "D", "EX", "DNS", "DNQ", "DNP", "DNPQ", "WD",
 })
 
 DEFAULT_FEATURE_COLS: tuple[str, ...] = (
@@ -98,10 +98,23 @@ def compute_fia_classified(df: pd.DataFrame) -> pd.Series:
 
 def _ensure_mech_flag(df: pd.DataFrame) -> np.ndarray:
     if "is_mech_dnf" in df.columns:
-        return pd.to_numeric(df["is_mech_dnf"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-    if "reason_retired" in df.columns:
-        return np.array([float(classify_dnf_status(s)[1]) for s in df["reason_retired"].fillna("")], dtype=float)
-    return np.zeros(len(df), dtype=float)
+        mech = pd.to_numeric(df["is_mech_dnf"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    elif "reason_retired" in df.columns:
+        mech = np.array([float(classify_dnf_status(s)[1]) for s in df["reason_retired"].fillna("")], dtype=float)
+    else:
+        mech = np.zeros(len(df), dtype=float)
+    # Disqualifications (skid-block wear, underweight, fuel sample, etc.) are technical
+    # exclusions, NEVER mechanical reliability failures -> exclude from car/engine mech hazard.
+    is_dsq = np.zeros(len(df), dtype=bool)
+    if "is_dsq" in df.columns:
+        is_dsq |= pd.to_numeric(df["is_dsq"], errors="coerce").fillna(0.0).to_numpy(dtype=float) > 0.5
+    if "position_text" in df.columns:
+        pt = df["position_text"].fillna("").astype(str).str.upper().str.strip()
+        is_dsq |= pt.isin({"DSQ", "DQ", "D"}).to_numpy()
+    for col in ("reason_retired", "status"):
+        if col in df.columns:
+            is_dsq |= df[col].fillna("").astype(str).str.lower().str.contains("disqualified", regex=False).to_numpy()
+    return np.where(is_dsq, 0.0, mech)
 
 
 def compute_causal_classification_features(

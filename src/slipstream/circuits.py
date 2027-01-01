@@ -171,23 +171,46 @@ def canonical_constructor(constructor_id: str) -> str:
     return CONSTRUCTOR_LINEAGE.get(cid, cid)
 
 
+def is_dsq_status(position_text: str = "", status: str = "") -> int:
+    """Return 1 if a race result represents a disqualification (F1DB or Jolpica/Ergast)."""
+    pt = str(position_text or "").strip().upper()
+    if pt in ("DSQ", "DQ", "D"):
+        return 1
+    s = str(status or "").strip().lower()
+    if "disqualified" in s:
+        return 1
+    return 0
+
+
+def is_medical_retirement(status: str = "") -> bool:
+    """Return True if retirement reason is driver illness/unwell/injury."""
+    s = str(status or "").strip().lower()
+    return any(k in s for k in ("unwell", "injury", "illness"))
+
+
 def classify_dnf_status(status: str) -> tuple[int, int]:
-    """Return (is_dnf, is_mechanical_dnf) from Jolpica/Ergast status text.
+    """Return (is_dnf, is_mechanical_dnf) from F1DB/Jolpica status or retirement text.
 
     Separating mechanical/reliability DNFs (attributed to constructor) from
     driver crashes/collisions (attributed to driver + circuit volatility) is a
     classic F1 signal that raw DNF rate conflates.
     """
     s = str(status or "").strip().lower()
-    if not s or s == "finished" or s.startswith("+") or "lap" in s:
+    if not s or s == "finished" or s.startswith("+"):
         return (0, 0)
     if s in ("disqualified", "excluded", "not classified", "retired"):
         return (1, 0)
+    # Check formation-lap, crash, spin, medical, and exclusion keywords BEFORE
+    # lapped-finisher checks ("1 Lap", "2 Laps") so e.g. "Accident on formation lap"
+    # is classified as a crash DNF (1, 0) rather than a lapped finisher (0, 0).
     crash_kws = (
-        "accident", "collision", "spun", "crash", "damage", "debris",
-        "puncture", "illness", "withdrew", "did not", "excluded", "disqualified",
+        "formation lap", "accident", "collision", "spun", "spin", "crash", "damage",
+        "debris", "puncture", "illness", "unwell", "injury", "withdrew", "did not",
+        "excluded", "disqualified",
     )
     if any(k in s for k in crash_kws):
         return (1, 0)
+    if "lap" in s:
+        return (0, 0)
     # Everything else (Engine, Gearbox, Hydraulics, Power Unit, Brakes, Electrical, Turbo, Fuel, etc.)
     return (1, 1)
