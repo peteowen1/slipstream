@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from .circuits import canonical_constructor, classify_dnf_status
+from .circuits import canonical_constructor, classify_dnf_status, is_dsq_status
 from .paths import RAW, ensure_dirs
 
 JOLPICA_BASE = "https://api.jolpi.ca/ergast/f1"
@@ -148,7 +148,12 @@ def ingest_jolpica_seasons(
                 drv = row.get("Driver", {})
                 con = row.get("Constructor", {})
                 status = row.get("status", "")
-                is_dnf, is_mech_dnf = classify_dnf_status(status)
+                pos_txt = str(row.get("positionText", ""))
+                is_dsq = is_dsq_status(pos_txt, status)
+                if is_dsq:
+                    is_dnf, is_mech_dnf = 1, 0
+                else:
+                    is_dnf, is_mech_dnf = classify_dnf_status(status)
                 fl = row.get("FastestLap") or {}
                 fl_time = _parse_lap_time_sec((fl.get("Time") or {}).get("time"))
                 fl_rank = int(fl["rank"]) if fl.get("rank") else np.nan
@@ -174,13 +179,15 @@ def ingest_jolpica_seasons(
                     "constructor_name": con.get("name", ""),
                     "grid": int(row.get("grid") or 0),
                     "position": int(row.get("position") or 0),
-                    "position_text": str(row.get("positionText", "")),
+                    "position_text": pos_txt,
                     "points": float(row.get("points") or 0.0),
                     "laps": int(row.get("laps") or 0),
                     "status": status,
                     "is_dnf": is_dnf,
                     "is_mech_dnf": is_mech_dnf,
+                    "is_dsq": is_dsq,
                     "race_time_ms": race_time_ms,
+                    "time_penalty_ms": np.nan,
                     "fastest_lap_sec": fl_time,
                     "fastest_lap_rank": fl_rank,
                 })

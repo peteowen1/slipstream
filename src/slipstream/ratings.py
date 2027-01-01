@@ -55,7 +55,13 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .circuits import MAJOR_REG_RESET_YEARS, canonical_constructor, get_circuit_profile
+from .circuits import (
+    MAJOR_REG_RESET_YEARS,
+    canonical_constructor,
+    get_circuit_profile,
+    is_dsq_status,
+    is_medical_retirement,
+)
 
 _EPOCH_ORDINAL: int = _dt_date(1970, 1, 1).toordinal()
 
@@ -126,6 +132,11 @@ class KalmanConfig:
     mech_dnf_prior_n: float = 18.0
     crash_dnf_prior_rate: float = 0.055
     crash_dnf_prior_n: float = 20.0
+    # Smooth probit grid-penalty pace & racecraft de-biasing slope (Arm C2):
+    # fitted strictly on <= 2022 Tune seasons (n=5,472) via ridge regression of
+    # r_score ~ q_score + beta * (probit(grid) - probit(quali_pos)). Prevents
+    # back-of-grid engine penalties from falsely deflating car/driver pace & racecraft.
+    pace_grid_pen_beta: float = 0.1567
     # Circuit affinity shrinkage (EB-shrunk orthogonalized 2-axis ridge: street & downforce-power;
     # tuned strictly on <= 2018, OOS-validated on 2019-2026: 8/8 seasons Q RMSE p=0.0007,
     # 7/8 seasons R RMSE p=0.0033, and 10/10 real 2024-2026 Polymarket/Kalshi markets!)
@@ -311,15 +322,153 @@ def _approx_race_days(season: int, rnd: int) -> int:
     return int(base_ord - _EPOCH_ORDINAL) + (max(1, int(rnd)) - 1) * 14
 
 
-def _normalize_race_finish_arr(pos_arr: np.ndarray, is_mech_arr: np.ndarray) -> np.ndarray:
-    """Fast array version of probit race finish score masking mechanical DNFs."""
+def _probit_pos(pos_arr: np.ndarray, n: int) -> np.ndarray:
+    """Blom normal-quantile (probit) transform of 1..n rank positions."""
+    if n <= 1:
+        return np.zeros(len(pos_arr), dtype=np.float64)
+    pos = np.clip(pos_arr.astype(np.float64, copy=False), 1.0, float(n))
+    u = np.clip((n - pos + 0.625) / (n + 0.25), 0.01, 0.99)
+    return norm.ppf(u)
+
+
+def reconstruct_pre_penalty_positions(
+    pos_arr: np.ndarray,
+    is_dnf_arr: np.ndarray | None = None,
+    laps_arr: np.ndarray | None = None,
+    race_time_ms_arr: np.ndarray | None = None,
+    time_pen_ms_arr: np.ndarray | None = None,
+    is_dsq_arr: np.ndarray | None = None,
+) -> np.ndarray:
+    """Reconstruct pre-penalty on-track finishing order for a single race (Arm D1).
+
+    For classified finishers with finite ``race_time_ms``, subtracts F1DB
+    ``time_penalty_ms`` and re-ranks within same-lap finishers across their
+    original finish slots. Official ``pos_arr`` is never mutated and remains
+    untouched for match targets (``y_win``, ``y_podium``, ``points``).
+    Gracefully returns ``pos_arr.copy()`` when timing or penalty columns are
+    absent (synthetic test frames or Jolpica fallback).
+    """
+    pre_pos = pos_arr.astype(np.float64, copy=True)
+    n = len(pre_pos)
+    if n < 2 or race_time_ms_arr is None or time_pen_ms_arr is None:
+        return pre_pos
+
+    rt = np.asarray(race_time_ms_arr, dtype=np.float64)
+    tp_raw = np.asarray(time_pen_ms_arr, dtype=np.float64)
+    tp = np.where(np.isfinite(tp_raw) & (tp_raw > 0.0), tp_raw, 0.0)
+
+    eligible = np.isfinite(rt)
+    if is_dnf_arr is not None:
+        eligible &= np.asarray(is_dnf_arr, dtype=np.int64) == 0
+    if is_dsq_arr is not None:
+        eligible &= ~np.asarray(is_dsq_arr, dtype=bool)
+
+    idx = np.flatnonzero(eligible)
+    if len(idx) < 2 or not np.any(tp[idx] > 0.0):
+        return pre_pos
+
+    pre_time = rt[idx] - tp[idx]
+    laps_sub = (
+        np.asarray(laps_arr, dtype=np.float64)[idx]
+        if laps_arr is not None
+        else np.zeros(len(idx), dtype=np.float64)
+    )
+    laps_sub = np.where(np.isfinite(laps_sub), laps_sub, 0.0)
+    orig_pos_sub = pre_pos[idx]
+    # Primary key: highest laps first (-laps), secondary: lowest pre-penalty time, tertiary: official pos
+    order = np.lexsort((orig_pos_sub, pre_time, -laps_sub))
+    orig_slots = np.sort(orig_pos_sub)
+    pre_pos[idx[order]] = orig_slots
+    return pre_pos
+
+
+def _extract_race_hygiene_arrays(
+    df: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Derive clean (pace_mask, haz_mech, haz_crash, is_dsq, is_dnf_eff) hygiene flags (Arm B1).
+
+    Ensures:
+      - Disqualifications (F1DB ``is_dsq`` / ``position_text='DSQ'`` or Jolpica
+        ``position_text='D'`` / ``status='Disqualified'``) are masked from pace ratings
+        AND excluded from both constructor mechanical and driver crash hazards.
+      - Medical withdrawals (``Unwell``, ``Injury``, ``Illness``) are masked from pace
+        and excluded from both mechanical and crash hazards.
+      - Formation-lap accidents and ``Spin`` retirements are treated as non-mechanical
+        driver crash DNFs even on un-refreshed Parquet caches.
+    """
+    n = len(df)
+    is_dnf = (
+        pd.to_numeric(df["is_dnf"], errors="coerce").fillna(0).to_numpy(dtype=np.int64).copy()
+        if "is_dnf" in df.columns
+        else np.zeros(n, dtype=np.int64)
+    )
+    is_mech = (
+        pd.to_numeric(df["is_mech_dnf"], errors="coerce").fillna(0).to_numpy(dtype=np.int64).copy()
+        if "is_mech_dnf" in df.columns
+        else np.zeros(n, dtype=np.int64)
+    )
+
+    is_dsq = np.zeros(n, dtype=bool)
+    if "is_dsq" in df.columns:
+        is_dsq |= pd.to_numeric(df["is_dsq"], errors="coerce").fillna(0).to_numpy(dtype=np.int64) > 0
+
+    pt_vals = (
+        df["position_text"].fillna("").astype(str).tolist()
+        if "position_text" in df.columns
+        else None
+    )
+    rr_vals = (
+        df["reason_retired"].fillna("").astype(str).tolist()
+        if "reason_retired" in df.columns
+        else (df["status"].fillna("").astype(str).tolist() if "status" in df.columns else None)
+    )
+
+    is_medical = np.zeros(n, dtype=bool)
+    if pt_vals is not None or rr_vals is not None:
+        for i in range(n):
+            pt = pt_vals[i] if pt_vals is not None else ""
+            rr = rr_vals[i] if rr_vals is not None else ""
+            if is_dsq_status(pt, rr):
+                is_dsq[i] = True
+            if rr:
+                rl = rr.strip().lower()
+                if is_medical_retirement(rl):
+                    is_medical[i] = True
+                elif "formation lap" in rl:
+                    is_dnf[i] = 1
+                    is_mech[i] = 0
+                elif rl == "spin":
+                    is_dnf[i] = 1
+                    is_mech[i] = 0
+
+    haz_mech = np.where(is_dsq | is_medical, 0, is_mech).astype(np.int64)
+    haz_crash = np.where(is_dsq | is_medical, 0, ((is_dnf == 1) & (haz_mech == 0))).astype(np.int64)
+    pace_mask = (haz_mech == 1) | is_dsq | is_medical
+    return pace_mask, haz_mech, haz_crash, is_dsq, is_dnf
+
+
+def _normalize_race_finish_arr(
+    pos_arr: np.ndarray,
+    pace_mask_arr: np.ndarray,
+    qpos_arr: np.ndarray | None = None,
+    grid_arr: np.ndarray | None = None,
+    pace_grid_pen_beta: float = 0.0,
+) -> np.ndarray:
+    """Fast array version of probit race finish score with optional smooth C2 grid-penalty de-biasing."""
     n = len(pos_arr)
     if n <= 1:
         return np.zeros(n, dtype=np.float64)
-    pos = np.clip(pos_arr.astype(np.float64, copy=False), 1.0, float(n))
-    u = np.clip((n - pos + 0.625) / (n + 0.25), 0.01, 0.99)
-    score = norm.ppf(u)
-    return np.where(is_mech_arr == 0, score, np.nan)
+    score = _probit_pos(pos_arr, n)
+    mask = np.asarray(pace_mask_arr, dtype=bool)
+    r_scores = np.where(~mask, score, np.nan)
+    if pace_grid_pen_beta != 0.0 and qpos_arr is not None and grid_arr is not None:
+        gr = np.asarray(grid_arr, dtype=np.float64)
+        gr_cl = np.where(np.isfinite(gr) & (gr > 0.0), gr, float(n))
+        qp = np.asarray(qpos_arr, dtype=np.float64)
+        qp_cl = np.where(np.isfinite(qp) & (qp > 0.0), qp, gr_cl)
+        grid_shift_z = _probit_pos(gr_cl, n) - _probit_pos(qp_cl, n)
+        r_scores = np.clip(r_scores - float(pace_grid_pen_beta) * grid_shift_z, -3.0, 3.0)
+    return r_scores
 
 
 def _normalize_race_finish_score(df_race: pd.DataFrame) -> pd.Series:
@@ -327,13 +476,16 @@ def _normalize_race_finish_score(df_race: pd.DataFrame) -> pd.Series:
 
     Uses normal-quantile (probit / Blom) transform of finishing rank so P1 vs P2
     is weighted much more heavily than P14 vs P15 (critical for podium/win
-    accuracy!). Mechanical DNFs are returned as NaN so they don't corrupt car
-    or driver pace ratings (they update the mechanical DNF hazard instead!).
+    accuracy!). Mechanical DNFs, DSQs, and medical withdrawals are returned as
+    NaN so they don't corrupt car or driver pace ratings.
     """
-    score = _normalize_race_finish_arr(
-        df_race["position"].to_numpy(dtype=np.float64),
-        df_race["is_mech_dnf"].to_numpy(),
-    )
+    pace_mask, _, _, is_dsq, is_dnf = _extract_race_hygiene_arrays(df_race)
+    pos_raw = df_race["position"].to_numpy(dtype=np.float64)
+    laps_arr = pd.to_numeric(df_race["laps"], errors="coerce").to_numpy(dtype=np.float64) if "laps" in df_race.columns else None
+    rt_arr = pd.to_numeric(df_race["race_time_ms"], errors="coerce").to_numpy(dtype=np.float64) if "race_time_ms" in df_race.columns else None
+    tp_arr = pd.to_numeric(df_race["time_penalty_ms"], errors="coerce").to_numpy(dtype=np.float64) if "time_penalty_ms" in df_race.columns else None
+    pos_pace = reconstruct_pre_penalty_positions(pos_raw, is_dnf, laps_arr, rt_arr, tp_arr, is_dsq)
+    score = _normalize_race_finish_arr(pos_pace, pace_mask)
     return pd.Series(score, index=df_race.index)
 
 
@@ -1032,12 +1184,25 @@ class F1KalmanEngine:
         )
         grid_arr = df_race["grid"].to_numpy(dtype=np.float64)
         pos_arr = df_race["position"].to_numpy(dtype=np.float64) if "position" in df_race.columns else np.full(n, 20.0)
-        is_mech_arr = df_race["is_mech_dnf"].to_numpy(dtype=np.int64) if "is_mech_dnf" in df_race.columns else np.zeros(n, dtype=np.int64)
-        is_dnf_arr = df_race["is_dnf"].to_numpy(dtype=np.int64) if "is_dnf" in df_race.columns else np.zeros(n, dtype=np.int64)
         pts_arr = df_race["points"].to_numpy(dtype=np.float64) if "points" in df_race.columns else np.zeros(n, dtype=np.float64)
+        laps_arr = pd.to_numeric(df_race["laps"], errors="coerce").to_numpy(dtype=np.float64) if "laps" in df_race.columns else None
+        rt_arr = pd.to_numeric(df_race["race_time_ms"], errors="coerce").to_numpy(dtype=np.float64) if "race_time_ms" in df_race.columns else None
+        tp_arr = pd.to_numeric(df_race["time_penalty_ms"], errors="coerce").to_numpy(dtype=np.float64) if "time_penalty_ms" in df_race.columns else None
+
+        pace_mask, haz_mech, haz_crash, is_dsq_arr, is_dnf_eff = _extract_race_hygiene_arrays(df_race)
+        pos_for_pace = reconstruct_pre_penalty_positions(
+            pos_arr, is_dnf_eff, laps_arr, rt_arr, tp_arr, is_dsq_arr
+        )
+        eff_dnf = ((haz_mech == 1) | (haz_crash == 1)).astype(np.int64)
 
         q_scores = _normalize_quali_pace_arr(gap_arr, qpos_arr, grid_arr)
-        r_scores = _normalize_race_finish_arr(pos_arr, is_mech_arr)
+        r_scores = _normalize_race_finish_arr(
+            pos_for_pace,
+            pace_mask,
+            qpos_arr=qpos_arr,
+            grid_arr=grid_arr,
+            pace_grid_pen_beta=self.cfg.pace_grid_pen_beta,
+        )
         cids_raw = [str(v) for v in df_race["constructor_lineage"].tolist()]
         dids = [str(v) for v in df_race["driver_id"].tolist()]
         dobs = [str(v) if pd.notna(v) else "" for v in df_race["driver_dob"].tolist()] if "driver_dob" in df_race.columns else [""] * n
@@ -1051,8 +1216,8 @@ class F1KalmanEngine:
             dobs=dobs,
             q_scores=q_scores,
             r_scores=r_scores,
-            is_dnf_arr=is_dnf_arr,
-            is_mech_arr=is_mech_arr,
+            is_dnf_arr=eff_dnf,
+            is_mech_arr=haz_mech,
             pos_arr=pos_arr,
             pts_arr=pts_arr,
             is_wet=is_wet,
@@ -1094,9 +1259,12 @@ class F1KalmanEngine:
         )
         grid_all = df_sorted["grid"].to_numpy(dtype=np.float64)
         pos_all = df_sorted["position"].to_numpy(dtype=np.float64) if "position" in df_sorted.columns else np.full(n_total, 20.0)
-        is_mech_all = df_sorted["is_mech_dnf"].to_numpy(dtype=np.int64) if "is_mech_dnf" in df_sorted.columns else np.zeros(n_total, dtype=np.int64)
-        is_dnf_all = df_sorted["is_dnf"].to_numpy(dtype=np.int64) if "is_dnf" in df_sorted.columns else np.zeros(n_total, dtype=np.int64)
         pts_all = df_sorted["points"].to_numpy(dtype=np.float64) if "points" in df_sorted.columns else np.zeros(n_total, dtype=np.float64)
+        laps_all = pd.to_numeric(df_sorted["laps"], errors="coerce").to_numpy(dtype=np.float64) if "laps" in df_sorted.columns else None
+        rt_all = pd.to_numeric(df_sorted["race_time_ms"], errors="coerce").to_numpy(dtype=np.float64) if "race_time_ms" in df_sorted.columns else None
+        tp_all = pd.to_numeric(df_sorted["time_penalty_ms"], errors="coerce").to_numpy(dtype=np.float64) if "time_penalty_ms" in df_sorted.columns else None
+        pace_mask_all, haz_mech_all, haz_crash_all, is_dsq_all, is_dnf_eff_all = _extract_race_hygiene_arrays(df_sorted)
+        eff_dnf_all = ((haz_mech_all == 1) | (haz_crash_all == 1)).astype(np.int64)
 
         # Find contiguous (season, round) slice boundaries in one vectorized pass
         race_keys = seasons_arr * 1000 + rounds_arr
@@ -1147,13 +1315,29 @@ class F1KalmanEngine:
                     bufs[col][idx] = snap[col]
                 bufs["is_wet"][idx] = is_wet
 
-            # 2. Update ratings with the completed race
+            # 2. Update ratings with the completed race (B1 hygiene + D1 pre-penalty order + C2 grid de-bias)
+            q_sl = qpos_all[s_idx:e_idx] if qpos_all is not None else None
+            g_sl = grid_all[s_idx:e_idx]
             q_scores = _normalize_quali_pace_arr(
                 gap_all[s_idx:e_idx] if gap_all is not None else None,
-                qpos_all[s_idx:e_idx] if qpos_all is not None else None,
-                grid_all[s_idx:e_idx],
+                q_sl,
+                g_sl,
             )
-            r_scores = _normalize_race_finish_arr(pos_all[s_idx:e_idx], is_mech_all[s_idx:e_idx])
+            pos_pace_sl = reconstruct_pre_penalty_positions(
+                pos_all[s_idx:e_idx],
+                is_dnf_eff_all[s_idx:e_idx],
+                laps_all[s_idx:e_idx] if laps_all is not None else None,
+                rt_all[s_idx:e_idx] if rt_all is not None else None,
+                tp_all[s_idx:e_idx] if tp_all is not None else None,
+                is_dsq_all[s_idx:e_idx],
+            )
+            r_scores = _normalize_race_finish_arr(
+                pos_pace_sl,
+                pace_mask_all[s_idx:e_idx],
+                qpos_arr=q_sl,
+                grid_arr=g_sl,
+                pace_grid_pen_beta=self.cfg.pace_grid_pen_beta,
+            )
             self._update_race_arrays(
                 season=s_i,
                 race_days=race_days,
@@ -1163,8 +1347,8 @@ class F1KalmanEngine:
                 dobs=dobs_all[s_idx:e_idx],
                 q_scores=q_scores,
                 r_scores=r_scores,
-                is_dnf_arr=is_dnf_all[s_idx:e_idx],
-                is_mech_arr=is_mech_all[s_idx:e_idx],
+                is_dnf_arr=eff_dnf_all[s_idx:e_idx],
+                is_mech_arr=haz_mech_all[s_idx:e_idx],
                 pos_arr=pos_all[s_idx:e_idx],
                 pts_arr=pts_all[s_idx:e_idx],
                 is_wet=is_wet,
@@ -1462,11 +1646,7 @@ def compute_race_peak_state_features(df_in: pd.DataFrame) -> pd.DataFrame:
         if "position" in df.columns
         else np.full(n_total, 20.0, dtype=np.float64)
     )
-    mech_arr = (
-        pd.to_numeric(df["is_mech_dnf"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
-        if "is_mech_dnf" in df.columns
-        else np.zeros(n_total, dtype=np.int64)
-    )
+    pace_mask_arr, _, _, _, _ = _extract_race_hygiene_arrays(df)
 
     race_keys = seasons_arr * 1000 + rounds_arr
     change_idx = np.flatnonzero(race_keys[1:] != race_keys[:-1]) + 1
@@ -1480,7 +1660,7 @@ def compute_race_peak_state_features(df_in: pd.DataFrame) -> pd.DataFrame:
             continue
         p = np.clip(pos_arr[s_idx:e_idx], 1.0, float(m))
         sc = norm.ppf(np.clip((m - p + 0.625) / (m + 0.25), 0.01, 0.99))
-        z_r[s_idx:e_idx] = np.where(mech_arr[s_idx:e_idx] == 0, sc, np.nan)
+        z_r[s_idx:e_idx] = np.where(~pace_mask_arr[s_idx:e_idx], sc, np.nan)
 
     dids_all = [str(v) for v in df["driver_id"].tolist()]
     cids_all = [str(v) for v in df["constructor_lineage"].tolist()]

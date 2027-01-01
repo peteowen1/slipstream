@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from .circuits import canonical_circuit, canonical_constructor, classify_dnf_status
+from .circuits import canonical_circuit, canonical_constructor, classify_dnf_status, is_dsq_status
 from .paths import RAW, ensure_dirs
 
 F1DB_ZIP_URL = "https://github.com/f1db/f1db/releases/latest/download/f1db-csv.zip"
@@ -49,7 +49,14 @@ def ingest_f1db(
         and out_sq.exists()
     ):
         res_df = pd.read_parquet(out_results)
-        if res_df["season"].max() >= end_year and res_df["season"].min() <= start_year:
+        has_hygiene_cols = {"is_dsq", "time_penalty_ms"}.issubset(res_df.columns)
+        has_dnp = bool((res_df["position_text"].fillna("").astype(str).str.upper().str.strip() == "DNP").any())
+        if (
+            has_hygiene_cols
+            and not has_dnp
+            and res_df["season"].max() >= end_year
+            and res_df["season"].min() <= start_year
+        ):
             return {
                 "races": pd.read_parquet(out_races),
                 "results": res_df,
@@ -122,19 +129,33 @@ def ingest_f1db(
     # Classify DNFs cleanly using F1DB's rich `reasonRetired` + `positionText`
     is_dnf_list = []
     is_mech_list = []
+    is_dsq_list = []
     for pos_txt, reason in zip(res["positionText"].fillna(""), res["reasonRetired"].fillna("")):
         pt = str(pos_txt).strip().upper()
         rs = str(reason).strip()
-        if rs:
+        dsq_flag = is_dsq_status(pt, rs)
+        is_dsq_list.append(dsq_flag)
+        if dsq_flag:
+            # Technical disqualifications (skid block wear, underweight, fuel sample, etc.)
+            # are exclusions, NOT mechanical failures or driver crashes.
+            is_dnf_list.append(1)
+            is_mech_list.append(0)
+        elif rs:
             d_flag, m_flag = classify_dnf_status(rs)
             is_dnf_list.append(d_flag)
             is_mech_list.append(m_flag)
-        elif pt in ("DNF", "RET", "DSQ", "DNS", "DNQ", "NC", "W"):
+        elif pt in ("DNF", "RET", "DSQ", "DQ", "DNS", "DNQ", "DNP", "NC", "W"):
             is_dnf_list.append(1)
             is_mech_list.append(0)
         else:
             is_dnf_list.append(0)
             is_mech_list.append(0)
+
+    time_pen_ms = (
+        pd.to_numeric(res["timePenaltyMillis"], errors="coerce")
+        if "timePenaltyMillis" in res.columns
+        else pd.Series(np.nan, index=res.index, dtype=float)
+    )
 
     res_out = pd.DataFrame({
         "race_id": res["raceId"].astype(int),
@@ -160,11 +181,15 @@ def ingest_f1db(
         "reason_retired": res["reasonRetired"].fillna("").astype(str),
         "is_dnf": is_dnf_list,
         "is_mech_dnf": is_mech_list,
+        "is_dsq": is_dsq_list,
         "race_time_ms": pd.to_numeric(res["timeMillis"], errors="coerce"),
+        "time_penalty_ms": time_pen_ms,
         "gap_ms": pd.to_numeric(res["gapMillis"], errors="coerce"),
     })
-    # Drop DNS/DNQ non-starters so field only includes actual race starters
-    res_out = res_out[~res_out["position_text"].str.upper().isin(["DNS", "DNQ", "DNPQ", "EX", "W"])].reset_index(drop=True)
+    # Drop DNS/DNQ/DNP non-starters so field only includes actual race starters
+    res_out = res_out[
+        ~res_out["position_text"].str.upper().str.strip().isin(["DNS", "DNQ", "DNP", "DNPQ", "EX", "W"])
+    ].reset_index(drop=True)
 
     # Qualifying
     q = quali_raw[(quali_raw["year"] >= start_year) & (quali_raw["year"] <= end_year)].copy()
