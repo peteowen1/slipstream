@@ -1,11 +1,14 @@
 # slipstream — Next Steps
 
 1. **Live Saturday T+15m Post-Qualifying Automation (March 2027 Bahrain GP):**
-   Wire `scripts/05_weekend_pricer.py` to pull live OpenF1 qualifying results +
-   FIA provisional starting grid penalties + `sportweather` rain forecast
-   automatically 15 minutes after Q3 ends, republish `f1/f1_weekend_forecast.json`
-   via `scripts/06_publish_r2.py --include-weekend`, and alert high-edge GP Winner,
-   Top-Scoring Constructor, Top 10, Podium, and liquid H2H spots to the ITG Hub.
+   `src/slipstream/weather.py` (`D-16`, `sportweather v0.2.0`) now provides 25/25 F1
+   circuit lookups, air-density/wet-track/heat physics, and strictly pre-race
+   Open-Meteo forecasts via the shared Parquet cache. Wire `scripts/05_weekend_pricer.py`
+   to pull live OpenF1 qualifying results + FIA provisional starting grid penalties +
+   `fetch_race_weather_safe()` automatically 15 minutes after Q3 ends, republish
+   `f1/f1_weekend_forecast.json` via `scripts/06_publish_r2.py --include-weekend`,
+   and alert high-edge GP Winner, Top-Scoring Constructor, Top 10, Podium, and liquid
+   H2H spots to the ITG Hub.
 2. **Pre-Season Testing Pace Anchor (Bahrain Feb 2027) — DONE (`#16` + `D-14`):**
    Wired into R0 WDC/WCC (`season_sim.py`, `#16`), `pre_weekend` Race Winner
    (with faster-teammate peak/pair states + `l2=25`, slashing Locked `2026`
