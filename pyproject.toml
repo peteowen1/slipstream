@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+weather = ["sportweather @ git+https://github.com/peteowen1/sportweather.git#subdirectory=python"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
